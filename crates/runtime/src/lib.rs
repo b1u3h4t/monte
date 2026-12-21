@@ -570,7 +570,7 @@ pub fn build_strategy_engine_starting_at(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        true,
+        ExecutionMode::Live,
     )
 }
 
@@ -590,8 +590,13 @@ pub(crate) fn build_live_sim_strategy_engine(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        false,
+        ExecutionMode::Simulated,
     )
+}
+
+enum ExecutionMode {
+    Live,
+    Simulated,
 }
 
 fn build_strategy_engine_inner(
@@ -600,11 +605,13 @@ fn build_strategy_engine_inner(
     prod_strategy_id: u64,
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
-    feeds_show_own_orders: bool,
+    execution: ExecutionMode,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
     config.validate_with_registry(&signal_registry.validation_registry())?;
-    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?
-        .with_feeds_show_own_orders(feeds_show_own_orders);
+    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?;
+    if matches!(execution, ExecutionMode::Simulated) {
+        options = options.with_simulated_execution();
+    }
     options.starting_positions = starting_positions;
     for (instrument, rules) in order_rules {
         options = options.with_order_rules(instrument, rules);
