@@ -56,7 +56,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 - **Spot outcome shares:** requires `target_base_quantity` in `runtime.json`. Starting position is the account's `CONDITIONAL` share balance (`GET /balance-allowance?asset_type=CONDITIONAL&token_id=...`) minus `target_base_quantity` (see [Position At Startup](../../operations/live-strategies.md#position-at-startup)).
 - **Wallet balance telemetry:** reports `[instrument ("deposited"), "USDC" ("deposited")]` via `GET /balance-allowance`.
-- **One account, one strategy:** wallet locks claim the API key fingerprint, EOA signing address, and (when distinct) smart-wallet `funder_address`; `KeyUse::Unshared` prevents sharing keys across venues in a multi-venue strategy.
+- **One account, one strategy process:** wallet locks claim the API key fingerprint, EOA signing address, and (when distinct) smart-wallet `funder_address`. Several Polymarket venues in one strategy may share that key (`KeyUse::ClobOrders`) when they use distinct `token_id`s and at most one sets `enable_heartbeats: true`. Startup cancels all resting orders on the key (sibling markets included).
 
 ## Startup and Shutdown
 

@@ -432,6 +432,23 @@ fn route_http(
                 )
             }
         }
+        ("DELETE", "/orders") => {
+            let ids: Vec<String> = serde_json::from_str(body).unwrap_or_default();
+            let mut canceled = Vec::new();
+            let mut not_canceled = serde_json::Map::new();
+            for oid in ids {
+                if st.open_orders.remove(&oid).is_some() {
+                    st.order_statuses.insert(oid.clone(), "CANCELED".to_owned());
+                    canceled.push(oid);
+                } else {
+                    not_canceled.insert(oid, json!("order already canceled"));
+                }
+            }
+            (
+                200,
+                json!({ "canceled": canceled, "not_canceled": not_canceled }).to_string(),
+            )
+        }
         ("DELETE", "/cancel-market-orders") => {
             st.cancel_market_orders_calls += 1;
             let mut canceled = Vec::new();
@@ -707,7 +724,9 @@ fn submits_fills_deduplicates_and_cancels_orders() {
 }
 
 #[test]
-fn startup_refuses_foreign_market_resting_orders() {
+fn startup_cancels_foreign_market_resting_orders() {
+    // Multi-venue strategies share one API key across token_ids; startup must
+    // cancel sibling-market leftovers instead of refusing to start.
     let mut initial = FakeClobState::default();
     initial.open_orders.insert(
         "0xforeign".to_owned(),
@@ -719,12 +738,13 @@ fn startup_refuses_foreign_market_resting_orders() {
         }),
     );
     let server = FakeClobServer::start(initial);
-    let err = connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
-        .err()
-        .expect("expected startup to fail on foreign market order");
+    let (venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .expect("startup should cancel foreign resting orders");
+    drop(venue);
     assert!(
-        err.to_string().contains("another market"),
-        "expected foreign market error, got: {err}"
+        server.state.lock().unwrap().open_orders.is_empty(),
+        "expected foreign resting order canceled at startup"
     );
 }
 

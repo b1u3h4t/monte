@@ -18,6 +18,12 @@ pub enum KeyUse {
     /// `SolanaBlockhash` venues may share a key with each other (but not with
     /// EVM or off-chain venues).
     SolanaBlockhash,
+    /// Signs Polymarket CLOB orders. Uniqueness is per-order (`salt` /
+    /// timestamp / `tokenId`); there is no sequenced account nonce across
+    /// markets. Several Polymarket venues may share one L2 API key + funder
+    /// when they trade distinct `token_id`s (see validation). Heartbeats must
+    /// stay on at most one of them.
+    ClobOrders,
     /// Signs for an off-chain or non-EVM venue (AftermathPerps, Atlas,
     /// Extended, HelloTrade, Hyperliquid, Kalshi, Lighter, QFEX, Travix), whose signing
     /// nonces are not checked against the others; it shares its key with nothing.
@@ -27,15 +33,25 @@ pub enum KeyUse {
 impl KeyUse {
     /// Whether venues using one key in these ways can share it: any number of
     /// [`KeyUse::SolanaBlockhash`] venues may share a Solana wallet with each
-    /// other; otherwise at most one moves the EVM account nonce, at most one
-    /// signs Relay intents (two would interleave intent nonces and each other's
+    /// other; [`KeyUse::ClobOrders`] may share only with other `ClobOrders`;
+    /// otherwise at most one moves the EVM account nonce, at most one signs
+    /// Relay intents (two would interleave intent nonces and each other's
     /// would revert), and none is [`KeyUse::Unshared`] unless it is alone.
     pub fn can_share(uses: &[KeyUse]) -> bool {
         let count = |kind| uses.iter().filter(|&&used| used == kind).count();
-        uses.len() <= 1
-            || uses.iter().all(|&used| used == KeyUse::SolanaBlockhash)
-            || (count(KeyUse::Unshared) == 0
-                && count(KeyUse::SolanaBlockhash) == 0
+        if uses.len() <= 1 {
+            return true;
+        }
+        if count(KeyUse::Unshared) > 0 {
+            return false;
+        }
+        let clob = count(KeyUse::ClobOrders);
+        if clob > 0 {
+            // Polymarket-only sharing: every venue on this key must be ClobOrders.
+            return clob == uses.len();
+        }
+        uses.iter().all(|&used| used == KeyUse::SolanaBlockhash)
+            || (count(KeyUse::SolanaBlockhash) == 0
                 && count(KeyUse::AccountNonce) <= 1
                 && count(KeyUse::RelayIntents) <= 1)
     }

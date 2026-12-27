@@ -1132,7 +1132,8 @@ pub(crate) fn validate_separate_signing_keys(
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
                  that sends its own transactions (Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay or multiple Solana (Phoenix) venues may share \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, or Travix its own key. \
+                 Polymarket venues may share one key (ClobOrders). A Kuru2 venue through Relay or multiple Solana (Phoenix) venues may share \
                  one",
                 paths.join(", ")
             ),
@@ -1158,8 +1159,8 @@ pub(crate) fn validate_separate_signing_keys(
             ),
         ));
     }
-    // API-key venues (Kraken, OKX, Binance, Bybit, Coinbase, Polymarket) must not
-    // share an API key / account across two venues on the same exchange in one strategy.
+    // API-key venues (Kraken, OKX, Binance, Bybit, Coinbase) must not share an
+    // API key across two venues. Polymarket is validated separately (shared OK).
     validate_distinct_api_key_envs(
         venues,
         listed_venues,
@@ -1236,21 +1237,7 @@ pub(crate) fn validate_separate_signing_keys(
         },
         errors,
     );
-    validate_distinct_api_key_envs(
-        venues,
-        listed_venues,
-        "api_key_env",
-        |venue| match venue {
-            VenueConfig::Polymarket(pm) => Some(pm.api_key_env()),
-            _ => None,
-        },
-        |paths, name| {
-            format!(
-                "{paths} all use Polymarket API key {name}; give each Polymarket venue its own API key and account"
-            )
-        },
-        errors,
-    );
+    crate::venues::polymarket::validate_polymarket_multi_venue(venues, listed_venues, errors);
     crate::venues::bitget::validate_bitget_multi_venue(venues, listed_venues, errors);
     validate_distinct_api_key_envs(
         venues,

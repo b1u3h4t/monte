@@ -308,29 +308,16 @@ impl RestingAtStartup for PolymarketStartupCleaner<'_> {
     type Order = String;
 
     fn resting_orders(&mut self) -> Result<RestingOrders<Self::Order>, ExecutionError> {
+        // Cancel every open order on this API key. Multi-venue strategies share
+        // one key across distinct token_ids; refusing "foreign" markets would
+        // block sibling venues. Wallet locks already keep the key exclusive.
         let all = self
             .rt
             .block_on(self.rest.get_open_orders(None, None))
             .map_err(|e| ExecutionError::new(format!("Polymarket GET /data/orders: {e}")))?;
-        let mut own = Vec::new();
-        let mut foreign = Vec::new();
-        for order in all {
-            if order.asset_id == self.token_id {
-                own.push(order.id);
-            } else {
-                foreign.push(format!("{} (asset {})", order.id, order.asset_id));
-            }
-        }
-        let other_market = if foreign.is_empty() {
-            None
-        } else {
-            Some(ExecutionError::new(format!(
-                "Polymarket account has {} resting order(s) in another market: {}",
-                foreign.len(),
-                foreign.join(", ")
-            )))
-        };
-        Ok(RestingOrders::with_other_market(own, other_market))
+        let own: Vec<String> = all.into_iter().map(|order| order.id).collect();
+        let _ = (self.token_id, self.condition_id);
+        Ok(RestingOrders::with_other_market(own, None))
     }
 
     fn cancel(&mut self, orders: &[Self::Order]) -> Result<(), ExecutionError> {
@@ -338,10 +325,7 @@ impl RestingAtStartup for PolymarketStartupCleaner<'_> {
             return Ok(());
         }
         self.rt
-            .block_on(
-                self.rest
-                    .cancel_market_orders(self.condition_id, self.token_id),
-            )
+            .block_on(self.rest.cancel_orders(orders))
             .map_err(|e| ExecutionError::new(format!("Polymarket startup cancel failed: {e}")))?;
         Ok(())
     }

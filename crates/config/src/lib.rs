@@ -469,6 +469,7 @@ impl VenueConfig {
             },
             Self::Crystal(_) | Self::Univ3(_) | Self::Univ4(_) => KeyUse::AccountNonce,
             Self::Phoenix(_) => KeyUse::SolanaBlockhash,
+            Self::Polymarket(_) => KeyUse::ClobOrders,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
             | Self::EdgeX(_)
@@ -484,7 +485,6 @@ impl VenueConfig {
             | Self::Bitget(_)
             | Self::Bybit(_)
             | Self::Coinbase(_)
-            | Self::Polymarket(_)
             | Self::Ondo(_)
             | Self::Qfex(_)
             | Self::Travix(_) => KeyUse::Unshared,

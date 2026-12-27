@@ -1,6 +1,8 @@
-use crate::validation::{ValidationError, validate_env_names, validate_order_caps};
+use crate::validation::{ValidationError, validate_env_names, validate_order_caps, venue_path};
+use crate::VenueConfig;
 use monte_core::InstrumentId;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Default environment variable holding Polymarket's L2 API key UUID (`POLY_API_KEY`).
 pub const DEFAULT_POLYMARKET_API_KEY_ENV: &str = "POLYMARKET_API_KEY";
@@ -202,4 +204,121 @@ pub(crate) fn validate_polymarket_venue(
         venue.max_order_quote_notional,
         errors,
     );
+}
+
+/// Several Polymarket venues may share one L2 API key + funder when they trade
+/// distinct `token_id`s (CLOB orders use per-order salt, not a shared nonce).
+/// Refuse mismatched secrets / funders, duplicate tokens, and >1 heartbeat.
+pub(crate) fn validate_polymarket_multi_venue(
+    venues: &[VenueConfig],
+    listed_venues: bool,
+    errors: &mut Vec<ValidationError>,
+) {
+    let mut by_api: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, venue) in venues.iter().enumerate() {
+        if let VenueConfig::Polymarket(pm) = venue {
+            by_api.entry(pm.api_key_env()).or_default().push(index);
+        }
+    }
+    for (api_env, indices) in by_api {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let pms: Vec<&PolymarketVenueConfig> = indices
+            .iter()
+            .map(|&i| match &venues[i] {
+                VenueConfig::Polymarket(pm) => pm,
+                _ => unreachable!(),
+            })
+            .collect();
+        let paths: Vec<_> = indices
+            .iter()
+            .map(|&i| venue_path(listed_venues, i))
+            .collect();
+        let path_list = paths.join(", ");
+
+        let secret0 = pms[0].api_secret_env();
+        let pass0 = pms[0].api_passphrase_env();
+        let priv0 = venues[indices[0]].private_key_env();
+        let funder0 = pms[0]
+            .funder_address
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let sig0 = pms[0].signature_type.unwrap_or_default();
+        let net0 = pms[0].network.unwrap_or_default();
+        let v3_0 = pms[0].use_exchange_v3.unwrap_or(false);
+
+        for (pm, &idx) in pms.iter().zip(indices.iter()).skip(1) {
+            let path = venue_path(listed_venues, idx);
+            if pm.api_secret_env() != secret0 || pm.api_passphrase_env() != pass0 {
+                errors.push(ValidationError::new(
+                    format!("{path}.api_secret_env"),
+                    format!(
+                        "{path_list} share API key {api_env} but disagree on secret/passphrase envs"
+                    ),
+                ));
+            }
+            if venues[idx].private_key_env() != priv0 {
+                errors.push(ValidationError::new(
+                    format!("{path}.private_key_env"),
+                    format!(
+                        "{path_list} share API key {api_env} but disagree on private_key_env"
+                    ),
+                ));
+            }
+            let funder = pm.funder_address.as_deref().map(str::trim).unwrap_or("");
+            if funder != funder0
+                || pm.signature_type.unwrap_or_default() != sig0
+                || pm.network.unwrap_or_default() != net0
+                || pm.use_exchange_v3.unwrap_or(false) != v3_0
+            {
+                errors.push(ValidationError::new(
+                    format!("{path}.funder_address"),
+                    format!(
+                        "{path_list} share API key {api_env} but disagree on \
+                         funder/signature_type/network/use_exchange_v3"
+                    ),
+                ));
+            }
+        }
+
+        let mut tokens: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (&idx, pm) in indices.iter().zip(pms.iter()) {
+            if let Some(tid) = pm.token_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tokens.entry(tid).or_default().push(idx);
+            }
+        }
+        for (_tid, dups) in tokens {
+            if dups.len() > 1 {
+                let dup_paths: Vec<_> = dups
+                    .iter()
+                    .map(|&i| venue_path(listed_venues, i))
+                    .collect();
+                errors.push(ValidationError::new(
+                    format!("{}.token_id", dup_paths[dup_paths.len() - 1]),
+                    format!(
+                        "{} share the same token_id; each Polymarket venue needs a distinct outcome token",
+                        dup_paths.join(", ")
+                    ),
+                ));
+            }
+        }
+
+        let heartbeat_on: Vec<_> = indices
+            .iter()
+            .zip(pms.iter())
+            .filter(|(_, pm)| pm.enable_heartbeats.unwrap_or(false))
+            .map(|(&i, _)| venue_path(listed_venues, i))
+            .collect();
+        if heartbeat_on.len() > 1 {
+            errors.push(ValidationError::new(
+                format!("{}.enable_heartbeats", heartbeat_on[heartbeat_on.len() - 1]),
+                format!(
+                    "{} enable_heartbeats; only one Polymarket venue per API key may send heartbeats",
+                    heartbeat_on.join(", ")
+                ),
+            ));
+        }
+    }
 }

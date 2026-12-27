@@ -2267,7 +2267,7 @@ fn parses_polymarket_venue() {
     );
     assert_eq!(config.venues[0].tick_size(), Some(0.01));
     assert_eq!(config.venues[0].target_base_quantity(), Some(0.0));
-    assert_eq!(config.venues[0].key_use(), KeyUse::Unshared);
+    assert_eq!(config.venues[0].key_use(), KeyUse::ClobOrders);
     let venue = config.venues[0].as_polymarket().unwrap();
     assert_eq!(venue.network, None);
     assert_eq!(venue.signature_type, None);
@@ -2996,7 +2996,7 @@ fn venues_share_a_key_only_where_their_nonces_cannot_collide() {
 
 #[test]
 fn a_key_shares_one_account_nonce_sender_and_one_relay_signer_at_most() {
-    use KeyUse::{AccountNonce, RelayIntents, SolanaBlockhash, Unshared};
+    use KeyUse::{AccountNonce, ClobOrders, RelayIntents, SolanaBlockhash, Unshared};
     assert!(KeyUse::can_share(&[Unshared]));
     assert!(KeyUse::can_share(&[RelayIntents, AccountNonce]));
     assert!(KeyUse::can_share(&[SolanaBlockhash, SolanaBlockhash]));
@@ -3006,6 +3006,9 @@ fn a_key_shares_one_account_nonce_sender_and_one_relay_signer_at_most() {
     assert!(!KeyUse::can_share(&[SolanaBlockhash, AccountNonce]));
     assert!(!KeyUse::can_share(&[SolanaBlockhash, RelayIntents]));
     assert!(!KeyUse::can_share(&[SolanaBlockhash, Unshared]));
+    assert!(KeyUse::can_share(&[ClobOrders, ClobOrders]));
+    assert!(!KeyUse::can_share(&[ClobOrders, Unshared]));
+    assert!(!KeyUse::can_share(&[ClobOrders, AccountNonce]));
 }
 
 /// Every actor trades on some venue, each instrument on one, and every venue
