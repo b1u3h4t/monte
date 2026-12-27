@@ -19,12 +19,14 @@ use super::continuation::ReplayContinuation;
 use super::recorded_markets::market_dir_name;
 use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
-use crate::level_events::{ArchivedTradeSide, Level, LevelChange, is_print};
+use crate::level_events::{
+    ArchivedTradeSide, Level, LevelChange, TICK_SIZE_SCALAR_KEY, is_print, parse_tick_size,
+};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::{
     BookUpdate, BybitTradeUpdate, CoinbaseTradeUpdate, FeedBookLevel, LighterTradeUpdate,
-    MultiLevelBookUpdate, OkxTradeUpdate, PublicTradeUpdate, TradeUpdate,
+    MultiLevelBookUpdate, OkxTradeUpdate, PublicTradeUpdate, ScalarUpdate, TradeUpdate,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -157,6 +159,9 @@ where
     }
     segments.retain(&paths);
     let mut events = Vec::new();
+    // Active tick seen so far, so each archived `tickSize` change emits one
+    // scalar update rather than one per row.
+    let mut last_tick = None;
     for path in &paths {
         let rows = segments.rows_with(
             path,
@@ -164,7 +169,7 @@ where
             super::level_avro_fast::LevelArchivePlan::decode,
         )?;
         let before = events.len();
-        read_events(archive, rows, start_ns, end_ns, &mut events);
+        read_events(archive, rows, start_ns, end_ns, &mut last_tick, &mut events);
         if events.len() > before {
             transform_segment(path, &mut events[before..])?;
         }
@@ -190,7 +195,15 @@ pub(super) fn replay_archive_file(
 ) -> Result<Vec<MarketDataUpdate>> {
     let mut segments = Segments::transient();
     let mut events = Vec::new();
-    read_events(archive, segments.rows(path)?, 0, i64::MAX, &mut events);
+    let mut last_tick = None;
+    read_events(
+        archive,
+        segments.rows(path)?,
+        0,
+        i64::MAX,
+        &mut last_tick,
+        &mut events,
+    );
     let mut updates = Vec::new();
     for event in events {
         updates.extend(event.into_updates(instrument.clone())?);
@@ -283,6 +296,12 @@ pub(crate) enum LevelEventKind {
         book_trade: bool,
         extra: LevelTradeExtra,
     },
+    /// A change in the venue's active price tick, derived from the archived
+    /// row's `tickSize` field. Replays as a `tick_size` scalar update on the
+    /// instrument's feed, matching the live recorder's scalar.
+    TickSize {
+        tick_size: f64,
+    },
 }
 
 impl LevelEvent {
@@ -310,6 +329,7 @@ impl LevelEvent {
                 *price /= contract_size;
                 *size *= contract_size;
             }
+            LevelEventKind::TickSize { .. } => {}
         }
     }
 
@@ -345,6 +365,14 @@ impl LevelEvent {
             LevelEventKind::Snapshot { bids, asks } => Ok(vec![MarketDataUpdate::book_snapshot(
                 BookSnapshot::new(timestamp, instrument, feed_levels(bids), feed_levels(asks)),
             )]),
+            LevelEventKind::TickSize { tick_size } => {
+                Ok(vec![MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                    timestamp,
+                    instrument,
+                    TICK_SIZE_SCALAR_KEY,
+                    Some(tick_size),
+                ))])
+            }
             LevelEventKind::L2Update { changes } => {
                 if changes.is_empty() {
                     return Ok(Vec::new());
@@ -425,6 +453,9 @@ pub(super) struct ArchivedRecord {
     pub(super) timestamp_ns: i64,
     #[serde(default)]
     pub(super) source_sequence: Option<i64>,
+    /// Active price tick recorded on the row (Polymarket rows carry it).
+    #[serde(default)]
+    pub(super) tick_size: Option<String>,
     pub(super) payload: ArchivedPayload,
 }
 
@@ -624,6 +655,7 @@ fn read_events(
     records: &[ArchivedRecord],
     start_ns: i64,
     end_ns: i64,
+    last_tick: &mut Option<f64>,
     events: &mut Vec<LevelEvent>,
 ) {
     for record in records {
@@ -632,6 +664,23 @@ fn read_events(
         let timestamp_ns = record.received_timestamp_ns;
         if timestamp_ns < start_ns || timestamp_ns >= end_ns {
             continue;
+        }
+        // The row carries the active tick the venue had when it was recorded.
+        // A change from the last row emits a scalar update before the row's
+        // own event, as the live stream publishes it alongside the next event.
+        if let Some(tick_size) = record
+            .tick_size
+            .as_deref()
+            .and_then(parse_tick_size)
+            && *last_tick != Some(tick_size)
+        {
+            *last_tick = Some(tick_size);
+            events.push(LevelEvent {
+                timestamp_ns,
+                venue_timestamp_ns: None,
+                source_sequence: None,
+                kind: LevelEventKind::TickSize { tick_size },
+            });
         }
         let source_sequence = record
             .source_sequence

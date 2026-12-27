@@ -17,9 +17,12 @@ mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
-use crate::level_events::{ArchivedTradeSide, LevelChange};
+use crate::level_events::{
+    ArchivedTradeSide, LevelChange, TICK_SIZE_SCALAR_KEY, parse_tick_size,
+};
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate,
+    new_publisher_session_id,
 };
 use crate::local_book::LocalBook;
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
@@ -355,10 +358,18 @@ impl App {
                     new_tick_size,
                 } => {
                     if let Some(market) = self.markets.get_mut(&asset_id) {
+                        let mut tick_changed = None;
                         if let Some(ref tick) = new_tick_size
                             && !tick.trim().is_empty()
                         {
-                            market.current_tick_size = Some(tick.trim().to_string());
+                            let tick = tick.trim().to_string();
+                            if market.current_tick_size.as_deref() != Some(tick.as_str()) {
+                                tick_changed = parse_tick_size(&tick);
+                            }
+                            market.current_tick_size = Some(tick);
+                        }
+                        if let Some(tick_size) = tick_changed {
+                            market.publish_tick_size(received_timestamp_ns, tick_size);
                         }
                         eprintln!(
                             "Polymarket {} tick size changed: {:?} -> {:?}",
@@ -411,7 +422,15 @@ impl App {
         market.last_book_received_ns = Some(received_timestamp_ns);
         market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
         if let Some(tick_size) = snap.tick_size {
-            market.current_tick_size = Some(tick_size);
+            let tick_size = tick_size.trim().to_string();
+            if !tick_size.is_empty() {
+                let changed = market.current_tick_size.as_deref() != Some(tick_size.as_str());
+                let value = parse_tick_size(&tick_size);
+                market.current_tick_size = Some(tick_size);
+                if changed && let Some(tick_size) = value {
+                    market.publish_tick_size(received_timestamp_ns, tick_size);
+                }
+            }
         }
         let (bids, asks) = market.book.image();
         market.append_event(
@@ -936,6 +955,20 @@ impl MarketRuntime {
             received_timestamp_ns,
             book_hash,
             payload,
+        );
+    }
+
+    /// Publishes the active tick as a `tick_size` scalar on the live feed.
+    /// Replay derives the same scalar from the archived rows' `tickSize`.
+    fn publish_tick_size(&mut self, received_timestamp_ns: i64, tick_size: f64) {
+        self.live.add(
+            received_timestamp_ns,
+            received_timestamp_ns,
+            None,
+            vec![LiveMarketDataUpdate::Scalar {
+                key: TICK_SIZE_SCALAR_KEY.to_string(),
+                value: Some(tick_size),
+            }],
         );
     }
 

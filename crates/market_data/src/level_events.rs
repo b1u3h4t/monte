@@ -64,6 +64,21 @@ pub(crate) enum LevelPayload<T> {
     },
 }
 
+/// Scalar key carrying a venue's active price tick on a market's feed.
+/// Polymarket publishes it live when `tick_size_change` (or a book snapshot)
+/// changes the active tick, and replay derives it from each archived row's
+/// `tickSize` so live and replay expose the same scalar.
+pub(crate) const TICK_SIZE_SCALAR_KEY: &str = "tick_size";
+
+/// Parse an archived or venue tick-size string into a finite positive price
+/// step. Empty, malformed, and non-positive values are ignored.
+pub(crate) fn parse_tick_size(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
 /// Whether a trade printed anything. A trade with no price or size says
 /// nothing about the market, and a signal that took its price for a real one
 /// would be wrong; the live stream and replay both drop one on every venue

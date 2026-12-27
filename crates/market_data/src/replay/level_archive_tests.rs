@@ -593,3 +593,50 @@ fn atlas_source_sequence_and_legacy_trade_id_fallback_match_between_fast_and_ser
     assert!(non_atlas.iter().all(|u| u.header.source_sequence.is_none()));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tick_size_changes_replay_as_scalar_updates() {
+    let archive = archive_without_a_book_trade_type();
+    let record = |ts: i64, tick: Option<&str>| ArchivedRecord {
+        received_timestamp_ns: ts,
+        timestamp_ns: ts,
+        source_sequence: None,
+        tick_size: tick.map(str::to_string),
+        payload: ArchivedPayload::Snapshot {
+            bids: vec![ArchivedLevel { price: 0.96, size: 10.0 }],
+            asks: vec![ArchivedLevel { price: 0.97, size: 10.0 }],
+        },
+    };
+    let records = vec![
+        record(100, Some("0.01")),
+        record(200, Some("0.01")),
+        record(300, Some("0.001")),
+        record(400, None),
+        record(500, Some("0.001")),
+        record(600, Some("bad")),
+        record(700, Some("0.01")),
+    ];
+    let mut last_tick = None;
+    let mut events = Vec::new();
+    read_events(&archive, &records, 0, i64::MAX, &mut last_tick, &mut events);
+    let instrument = InstrumentId::from("POLYMARKET.BTC-UPDOWN-5M-TEST_UP");
+    let mut ticks = Vec::new();
+    for event in events {
+        let ts = event.timestamp_ns;
+        for update in event.into_updates(instrument.clone()).unwrap() {
+            if let Some(scalar) = update.as_scalar_update() {
+                assert_eq!(scalar.key, TICK_SIZE_SCALAR_KEY);
+                assert_eq!(scalar.timestamp, ts as u64);
+                ticks.push((ts, scalar.value));
+            }
+        }
+    }
+    assert_eq!(
+        ticks,
+        vec![
+            (100, Some(0.01)),
+            (300, Some(0.001)),
+            (700, Some(0.01))
+        ]
+    );
+}

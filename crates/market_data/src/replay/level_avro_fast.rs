@@ -358,6 +358,10 @@ fn is_int_or_long(node: &Node) -> bool {
     matches!(node, Node::Int | Node::Long)
 }
 
+fn is_string(node: &Node) -> bool {
+    matches!(node, Node::String)
+}
+
 // ---------------------------------------------------------------------------
 // level_archive direct decoder
 // ---------------------------------------------------------------------------
@@ -366,6 +370,7 @@ enum LevelRootFieldOp {
     ReceivedTimestampNs,
     TimestampNs,
     SourceSequence(NullableKind),
+    TickSize(NullableKind),
     Payload,
     Skip(SkipOp),
 }
@@ -426,6 +431,11 @@ impl LevelArchivePlan {
                 "sourceSequence" => root_fields.push(LevelRootFieldOp::SourceSequence(
                     compile_nullable(plan, *field_node, is_int_or_long)?,
                 )),
+                "tickSize" => root_fields.push(LevelRootFieldOp::TickSize(compile_nullable(
+                    plan,
+                    *field_node,
+                    is_string,
+                )?)),
                 "payload" => {
                     payload_node = Some(*field_node);
                     root_fields.push(LevelRootFieldOp::Payload);
@@ -462,6 +472,7 @@ impl LevelArchivePlan {
         let mut received_timestamp_ns = 0i64;
         let mut timestamp_ns = 0i64;
         let mut source_sequence = None;
+        let mut tick_size = None;
         let mut payload = None;
         for op in &self.root_fields {
             match op {
@@ -469,6 +480,11 @@ impl LevelArchivePlan {
                 LevelRootFieldOp::TimestampNs => timestamp_ns = read_long(input)?,
                 LevelRootFieldOp::SourceSequence(kind) => {
                     source_sequence = read_nullable(*kind, input, read_long)?;
+                }
+                LevelRootFieldOp::TickSize(kind) => {
+                    tick_size = read_nullable(*kind, input, |input| {
+                        Ok(read_str(input)?.to_owned())
+                    })?;
                 }
                 LevelRootFieldOp::Payload => payload = Some(self.decode_payload(plan, input)?),
                 LevelRootFieldOp::Skip(skip) => skip_op(*skip, plan, input)?,
@@ -478,6 +494,7 @@ impl LevelArchivePlan {
             received_timestamp_ns,
             timestamp_ns,
             source_sequence,
+            tick_size,
             payload: payload.expect("compiled schema has payload field"),
         })
     }

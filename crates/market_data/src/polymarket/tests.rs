@@ -755,6 +755,94 @@ fn tick_size_is_archived_and_updated_by_tick_size_change_and_book_snapshot() {
 }
 
 #[test]
+fn tick_size_change_publishes_live_scalar_and_replays_as_scalar_update() {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let market = test_market(YES_TOKEN, "tick-size-live-scalar", "Yes");
+    let instrument = market.instrument.clone();
+    crate::test_env::with_recorder_env::<serde_json::Value>(
+        "polymarket_tick_size_live_scalar",
+        &[],
+        &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
+        |root| {
+            let config = Config {
+                data_dir: root.join("polymarket"),
+                ws_url: "ws://127.0.0.1:1".to_string(),
+                run_seconds: None,
+                segment_duration: Some(Duration::from_secs(900)),
+                initial_lookback: Duration::from_secs(5),
+                avro_codec: AvroCodecChoice::Null,
+                markets: vec![market.clone()],
+            };
+            let mut app = App::from_config(config, test_schema()).expect("app");
+            let recv_ns = now_timestamp_ns().expect("now");
+            let now_ms = recv_ns / 1_000_000;
+            let snap = format!(
+                r#"{{"event_type":"book","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","timestamp":"{now_ms}","hash":"h0","bids":[{{"price":"0.96","size":"50"}}],"asks":[{{"price":"0.97","size":"50"}}]}}"#
+            );
+            app.handle_text(&snap, recv_ns).expect("snap");
+            let tick_change = format!(
+                r#"{{"event_type":"tick_size_change","market":"{CONDITION_ID}","asset_id":"{YES_TOKEN}","old_tick_size":"0.01","new_tick_size":"0.001","timestamp":"{}"}}"#,
+                now_ms + 5
+            );
+            app.handle_text(&tick_change, recv_ns + 5_000_000)
+                .expect("tick_change");
+            let pc = format!(
+                r#"{{"event_type":"price_change","market":"{CONDITION_ID}","timestamp":"{}","price_changes":[{{"asset_id":"{YES_TOKEN}","price":"0.965","size":"25","side":"BUY","hash":"h1","best_bid":"0.965","best_ask":"0.97"}}]}}"#,
+                now_ms + 10
+            );
+            app.handle_text(&pc, recv_ns + 10_000_000).expect("pc");
+            app.flush_live().expect("flush");
+            app.close_writers().expect("close");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut scalars = Vec::new();
+            while Instant::now() < deadline {
+                scalars = payloads
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|payload| {
+                        let env =
+                            crate::live_consume::parse_market_data_envelope(payload).ok()??;
+                        if env.meta.instrument.as_str() != instrument {
+                            return None;
+                        }
+                        env.packet.as_ref()?.updates().iter().find_map(|update| {
+                            let scalar = update.as_scalar_update()?;
+                            (scalar.key == TICK_SIZE_SCALAR_KEY).then_some(scalar.value)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if !scalars.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(scalars, vec![Some(0.001)]);
+
+            let reader = HistoricalMarketDataReader::new(Some(root.to_path_buf())).expect("reader");
+            let packets = reader
+                .load_packets(
+                    &InstrumentId::new(instrument.clone()),
+                    (recv_ns - 1_000_000_000) as u64,
+                    (recv_ns + 1_000_000_000) as u64,
+                )
+                .expect("replay");
+            let replayed_scalars: Vec<_> = packets
+                .iter()
+                .flat_map(|packet| packet.updates())
+                .filter_map(|update| update.as_scalar_update())
+                .map(|scalar| (scalar.key.as_str(), scalar.value))
+                .collect();
+            assert_eq!(
+                replayed_scalars,
+                vec![(TICK_SIZE_SCALAR_KEY, Some(0.01)), (TICK_SIZE_SCALAR_KEY, Some(0.001))]
+            );
+        },
+    );
+}
+
+#[test]
 fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates_cleanly() {
     let (nats_url, payloads) = crate::test_env::capturing_nats();
     let market = test_market(YES_TOKEN, "minute-image-live-ts", "Yes");
