@@ -43,6 +43,67 @@ pub(crate) fn with_env(vars: &[(&str, Option<&str>)], body: impl FnOnce()) {
     body();
 }
 
+const RECORDER_DEFAULTS: &[(&str, Option<&str>)] = &[
+    ("MARKET_DATA_NATS_URL", None),
+    ("NATS_URL", None),
+    ("NATS_ADDR", None),
+    ("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("0")),
+    ("CONFIG_REFRESH_SECONDS", None),
+    // A test's venue hangs up to end the run, unless it asks to reconnect.
+    (crate::recorder_websocket::RECONNECT_LIMIT_ENV, Some("0")),
+];
+
+/// A recorder claims its archive once. Reloading its configuration while
+/// the lock is held must succeed without trying to claim it again.
+#[track_caller]
+pub(crate) fn startup_and_reload<T>(
+    load: impl Fn() -> anyhow::Result<T>,
+    archive: impl Fn(&T) -> &Path,
+) -> (T, T) {
+    let startup = load().expect("startup config");
+    crate::archive_lock::claim(archive(&startup)).expect("startup claims the archive");
+    let reloaded = load().expect("reload while this process holds the archive");
+    assert_eq!(archive(&startup), archive(&reloaded));
+    (startup, reloaded)
+}
+
+#[track_caller]
+pub(crate) fn assert_event_schema<T>(
+    schema: &str,
+    events: impl IntoIterator<Item = T>,
+    encode: impl Fn(T, i64) -> apache_avro::types::Value,
+) {
+    let schema = apache_avro::Schema::parse_str(schema).unwrap();
+    for (sequence, event) in events.into_iter().enumerate() {
+        let value = encode(event, sequence as i64);
+        assert!(value.validate(&schema), "event {sequence}: {value:?}");
+    }
+}
+
+/// For tests that construct a recorder directly. Hold through the run since
+/// startup reads the NATS address, then the run loop reads refresh and
+/// reconnect settings. Another test's NATS server accepts only one client.
+pub(crate) fn recorder_env() -> EnvGuard {
+    env_guard(RECORDER_DEFAULTS)
+}
+
+/// Segments are cut on the wall clock, so a recorder running across a cut
+/// writes two files where its test expects one. [`with_recorder_env`] and the
+/// tests' own configs use [`ONE_SEGMENT`], which leaves only UTC midnight: when
+/// it is a few seconds away, start after it.
+fn wait_out_midnight() {
+    const LONGEST_RUN_NS: i64 = 15_000_000_000;
+    let now = crate::recorder_common::now_timestamp_ns().unwrap();
+    let left = crate::avro_files::next_utc_day_start(now) - now;
+    if left < LONGEST_RUN_NS {
+        std::thread::sleep(std::time::Duration::from_nanos(left as u64));
+    }
+}
+
+/// The segment duration for a test that reads back a single segment.
+pub(crate) const ONE_SEGMENT: Option<std::time::Duration> =
+    Some(std::time::Duration::from_secs(86_400));
+
 /// [`with_env`] for a test that awaits: `vars` stay set until the guard drops.
 pub(crate) struct EnvGuard {
     saved: Vec<(String, Option<String>)>,
@@ -51,6 +112,7 @@ pub(crate) struct EnvGuard {
 
 pub(crate) fn env_guard(vars: &[(&str, Option<&str>)]) -> EnvGuard {
     let _lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    wait_out_midnight();
     let mut saved = Vec::new();
     for (key, value) in vars {
         saved.push((key.to_string(), env::var(key).ok()));
@@ -63,6 +125,8 @@ impl Drop for EnvGuard {
     fn drop(&mut self) {
         self.saved
             .iter()
+            // A test can override a helper default for the same variable.
+            .rev()
             .for_each(|(key, value)| set(key, value.as_deref()));
     }
 }
@@ -310,7 +374,7 @@ pub(crate) enum Hangup {
 }
 
 /// When a [`reconnecting_socket`] connection sends and hangs up: at once,
-/// after [`IDLE`], or hanging up only once notified (or after a second).
+/// after [`IDLE`], or hanging up only once notified (or after 5 s).
 #[derive(Clone)]
 pub(crate) enum Pace {
     Now,
@@ -361,9 +425,9 @@ pub(crate) async fn reconnecting_socket(
                     let _ = socket.send(message).await;
                 }
                 if let Pace::Hold(hold) = pace {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), hold.notified()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), hold.notified()).await;
                     // Let the recorder take in what `hold` announced.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
                 let close = match hangup {
                     Hangup::Away => Some((CloseCode::Away, "".into())),
@@ -472,6 +536,38 @@ pub(crate) fn write_recorded_instruments<T: serde::Serialize>(dir: &Path, entrie
     path.to_string_lossy().into_owned()
 }
 
+/// Both sides of the recorder serialization fixtures use these same levels.
+pub(crate) fn sample_levels() -> Vec<crate::level_events::Level> {
+    use crate::level_events::Level;
+    vec![
+        Level {
+            price: 100.0,
+            size: 2.0,
+        },
+        Level {
+            price: 99.5,
+            size: 0.25,
+        },
+    ]
+}
+
+pub(crate) fn sample_level_changes() -> Vec<crate::level_events::LevelChange> {
+    use crate::level_events::LevelChange;
+    use monte_core::Side;
+    vec![
+        LevelChange {
+            side: Side::Buy,
+            price: 100.0,
+            size: 0.0,
+        },
+        LevelChange {
+            side: Side::Sell,
+            price: 101.0,
+            size: 3.5,
+        },
+    ]
+}
+
 /// Every segment (`.avro` file) under `dir`, sorted; none if it is missing.
 pub(crate) fn segment_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -501,6 +597,31 @@ fn segment_reader(path: &Path) -> apache_avro::Reader<'static, std::fs::File> {
 pub(crate) fn segment_definition<T: serde::de::DeserializeOwned>(path: &Path) -> T {
     serde_json::from_slice(&segment_reader(path).user_metadata()["market_definition"])
         .expect("the segment carries a market definition")
+}
+
+pub(crate) fn segment_event_types(path: &Path) -> Vec<String> {
+    use apache_avro::types::Value;
+
+    segment_reader(path)
+        .map(|row| match row.unwrap() {
+            Value::Record(fields) => fields
+                .into_iter()
+                .find(|(name, _)| name == "eventType")
+                .and_then(|(_, value)| match value {
+                    Value::Enum(_, label) => Some(label),
+                    _ => None,
+                })
+                .expect("eventType enum"),
+            other => panic!("expected record, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Read fields directly from the recorder, before any replay normalization.
+pub(crate) fn archived_rows(path: &Path) -> Vec<JsonValue> {
+    segment_reader(path)
+        .map(|row| apache_avro::from_value(&row.unwrap()).unwrap())
+        .collect()
 }
 
 /// The number of rows in the segment at `path`.
@@ -550,17 +671,15 @@ pub(crate) fn with_recorder_env<T: serde::Serialize>(
         ("WS_URL", None),
         ("RUN_SECONDS", None),
         ("CAPTURE_SECONDS", None),
-        ("SEGMENT_SECONDS", None),
+        // The longest window, so a run stays in one segment (see `env_guard`).
+        ("SEGMENT_SECONDS", Some("86400")),
         ("AVRO_CODEC", Some("null")),
         ("AVRO_ZSTD_LEVEL", None),
-        ("MARKET_DATA_NATS_URL", None),
-        ("NATS_URL", None),
-        ("NATS_ADDR", None),
-        ("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("0")),
-        ("CONFIG_REFRESH_SECONDS", None),
-        // A test's venue hangs up to end the run, unless it asks to reconnect.
-        (crate::recorder_websocket::RECONNECT_LIMIT_ENV, Some("0")),
+        // Scripted frames can wait for the environment lock and earlier
+        // recorder runs. Keep their trades fresh unless a test overrides this.
+        ("INITIAL_LOOKBACK_SECONDS", Some("60")),
     ];
+    all_vars.extend_from_slice(RECORDER_DEFAULTS);
     all_vars.extend_from_slice(vars);
     with_env(&all_vars, || body(&root));
     let _ = std::fs::remove_dir_all(&root);
@@ -582,6 +701,36 @@ where
     })
 }
 
+/// Check the reason for stopping so an unrelated startup error or the
+/// harness timeout cannot satisfy a disconnect test.
+#[track_caller]
+pub(crate) fn assert_recorder_stops<F>(
+    runtime: &tokio::runtime::Runtime,
+    run: impl FnOnce() -> F,
+    expected: &str,
+) where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let error = run_until_done(runtime, run).expect_err("recorder should stop");
+    assert!(
+        error.to_string().contains(expected),
+        "expected {expected}, got {error:#}"
+    );
+}
+
+pub(crate) fn decoded_envelopes(
+    payloads: &Mutex<Vec<Vec<u8>>>,
+) -> Vec<crate::live_consume::ParsedEnvelope> {
+    payloads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|raw| {
+            crate::live_consume::parse_market_data_envelope(raw).expect("decode live envelope")
+        })
+        .collect()
+}
+
 pub(crate) fn captured_envelopes(
     payloads: &Mutex<Vec<Vec<u8>>>,
     instrument: &str,
@@ -590,15 +739,8 @@ pub(crate) fn captured_envelopes(
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let envelopes: Vec<_> = payloads
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|raw| {
-                crate::live_consume::parse_market_data_envelope(raw).expect("decode live envelope")
-            })
-            .filter(|env| env.meta.instrument.as_str() == instrument)
-            .collect();
+        let mut envelopes = decoded_envelopes(payloads);
+        envelopes.retain(|env| env.meta.instrument.as_str() == instrument);
         if envelopes.len() >= expected || Instant::now() >= deadline {
             assert_eq!(envelopes.len(), expected, "{instrument} live envelopes");
             return envelopes;
@@ -675,9 +817,11 @@ pub(crate) fn assert_live_replay_equivalence(
         );
         for (j, (actual, expected)) in packet.updates().iter().zip(archived.updates()).enumerate() {
             let mut header = expected.header.clone();
-            // Binance and EdgeX publish full trade updates with per-trade venue time.
-            // Flat book updates and generic trades only carry the envelope time.
+            // Binance, EdgeX, and recorders using live_updates_from_market_data_updates
+            // keep per-trade venue time; flat book updates and generic trades only
+            // carry the envelope time.
             if header.source_exchange != monte_engine::SourceExchange::EdgeX
+                && actual.header.venue_timestamp_ns.is_none()
                 && !matches!(
                     expected.payload,
                     monte_engine::MarketDataUpdatePayload::PublicTrade(
@@ -718,4 +862,60 @@ pub(crate) fn assert_live_replay_equivalence(
         live_engine.on_after_packet();
         replay_engine.on_after_packet();
     }
+}
+
+pub(crate) async fn assert_recent_block_verification<V: crate::onchain::OnchainVenue>(
+    number: u64,
+    setup: impl FnOnce(String) -> (V, V::State),
+) {
+    use crate::onchain::BlockRef;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let (venue, mut state) = setup(format!("http://{addr}"));
+
+    let old = BlockRef {
+        number,
+        hash: format!("0x{:064x}", number),
+        timestamp_ns: 1_700_000_000_000_000_000,
+    };
+    venue.verify(&mut state, &old).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "old block must not hit RPC");
+
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let recent = BlockRef {
+        number,
+        hash: format!("0x{:064x}", number),
+        timestamp_ns: now_ns,
+    };
+    venue.verify(&mut state, &recent).await.unwrap();
+    assert!(
+        hits.load(Ordering::SeqCst) > 0,
+        "recent block must attempt RPC and swallow errors non-fatally"
+    );
+    server.abort();
 }

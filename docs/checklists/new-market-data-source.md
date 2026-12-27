@@ -1,7 +1,117 @@
 # New Market Data Sources
 
-- Read `docs/architecture/recording.md` first: it explains the model behind
-  the rules below.
+Use this checklist for new sources and recorders. For contract, schema or
+feed upgrades, apply the sections affected by the change and verify replay
+across the transition. Read [Recording](../architecture/recording.md) first.
+
+- [Source semantics and compatibility](#source-semantics-and-compatibility)
+- [Recording and integration](#recording-and-integration)
+- [Validation on recorded data](#validation-on-recorded-data)
+- [Profiling and delivery](#profiling-and-delivery)
+- [PR description](#pr-description)
+- [Market data page standard](#market-data-page-standard)
+
+## Source semantics and compatibility
+
+- Inspect nearby recorders in `crates/market_data/src`, venue resolvers in
+  `crates/venues/src`, replay adapters in `crates/market_data/src/replay` and
+  the [archive schemas](../reference/market-data-spec/README.md). Follow
+  [Market Data Correctness](../architecture/market-data-correctness.md).
+- Before changing a parser, inspect its signal sampling tests. If they do
+  not establish current behavior, add and commit the missing coverage first.
+  Include pre-upgrade fixtures and exercise both versions and the transition
+  when available.
+- Prefer to preserve the meaning of what the exchange sent in both the
+  archive and the live stream. Keep event order, IDs, timestamps and flags
+  that a parser needs to interpret the data. For example, record a newest-first
+  trade array as received and apply the same chronological ordering in the
+  live and replay parsers. Test the recorded order and the resulting market
+  state separately.
+- When feeds overlap, archive each feed independently and publish each one
+  on the live stream. Preserve each message's source channel and any sequence
+  numbers the exchange supplies, even when another feed already reported the
+  same change. Use the same parser logic in live trading and replay to
+  arbitrate between feeds. Test that both messages survive capture and that
+  live and replay produce the same book.
+- Packet boundaries follow Monte's receive clock. Group the frames of one
+  socket read into one packet per market. If interpretation depends on which
+  events came from the same message, retain that information inside the
+  packet. Test two messages in one read.
+- Identify instruments and native IDs, units, precision, timestamps and
+  ordering rules. Distinguish absolute quantities from deltas. Normalize
+  trades to aggressor side. On the visible book, buys consume asks
+  and sells consume bids.
+- Identify prints that bypass displayed liquidity. Preserve their flags
+  through recording and replay and classify them in
+  `PublicTradeUpdate::is_book_trade`. Test an off-book print large enough
+  to sweep the best level at its price. Trade Signals should see it, while
+  visible depth, simulated queue position and fills stay unchanged.
+- If subscribing returns recent trades, test adding a market after the
+  recorder starts. Include a print between recorder startup and the new
+  market's recording start. Exclude it from both archive and live output.
+  On resubscription, deduplicate overlapping history and retain any missed
+  trades within the recording window exactly once.
+- For migrations, specify how replay distinguishes historical formats.
+  Preserve old decoding unless the compatibility change is intentional.
+  For contract upgrades, record the chain, addresses, ABI versions, activation
+  block or time, changed event meanings and token decimals. Account for
+  block, transaction and log ordering, finality and reorgs.
+- Choose the finest available feed. Prefer individual order changes and
+  per-fill trades, then aggregate level deltas, then periodic snapshots.
+  Preserve full depth and precision when available, including when that
+  requires decoding on-chain logs. Snapshots lose intervening changes.
+- Keep each atomic source event together in `MarketDataPacket`.
+  For order-by-order books, emit `Order` changes with order ID and remaining
+  quantity. Use `TradeOrder` when one event both prints a trade and changes
+  the order. See [Market Update Types](../architecture/market-update-types.md)
+  and [Market Data by Venue](../venues/market-data/README.md).
+- Specify how to seed the book, including the first incremental update to
+  apply. Replay from the latest snapshot at or before the requested start
+  and apply only later updates. Handle reconnects, duplicates, sequence gaps
+  and resynchronization explicitly. Keep incomplete books invalid. Test
+  supported creates, changes, cancels, partial and full fills, and resets.
+- For deltas with sequence ranges or predecessor IDs, test a gap
+  after several valid updates. A higher end sequence alone cannot
+  prove continuity. Check the start or previous sequence against the last
+  applied update for that market.
+  Verify that neither a subscription acknowledgement nor a delta can
+  reseed the book while waiting for a required venue snapshot.
+- For a truncated snapshot, track the range known to be complete on each
+  side. An isolated update beyond that range leaves intervening levels
+  unknown. Exclude sparse tails from published depth, including buffered
+  updates and periodic images. Test a depth walk past the boundary and
+  invalidate the book if a side runs out of known levels.
+- When trades have an independent sequence, keep archiving and publishing
+  valid prints during startup and book recovery. Preserve deduplication
+  across book resets and verify a trade cannot seed an invalid book.
+  Test a restart with a previously valid book and a trade before the new
+  seed. Clear the old book before applying the trade in live and replay,
+  even if the previous recorder crashed without sending an invalidation.
+- Apply recovery backoff and retry limits until the book actually seeds.
+  Test a successful REST response ahead of buffered diffs followed by a
+  diff that skips the required bridge. Document which sequence guarantees
+  survive filtering when unchanged diffs advance the wire sequence.
+- While REST is pending, deliver the same bridging diff twice, then the
+  next linked diff. Verify the bridge applies at most once without a false
+  gap or another request. Test both startup and recovery after a gap.
+- Budget weighted REST requests across all markets sharing a quota. Test
+  simultaneous startup at the maximum market count followed by retries.
+  Honor `Retry-After` across the affected markets without blocking WebSocket
+  reads. Document headroom for other endpoints and processes on the same IP.
+- For order-by-order venues, update `SourceExchange::is_order_by_order`,
+  implement `monte_feed::OrderKeyedBook` for the recorder's book, and call
+  `remove_stale_orders` from `crates/market_data/src/stale_orders.rs`
+  after applying each event to the book. This keeps snapshots consistent
+  with
+  [feed cleanup](../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
+
+## Recording and integration
+
+- Follow [recorder setup](../operations/recorder-setup/README.md). Write
+  day-partitioned Avro OCF segments using the shared `AVRO_CODEC` selection
+  (`null`, `deflate` or the default `zstandard`). For resumable sources,
+  restart from the last checkpoint or archived snapshot and make repeated
+  writes of an already finalized segment a no-op.
 - Every recorder, and every backfill path for it, must write one segment per
   instrument and stream per UTC-aligned 15-minute window (`SEGMENT_SECONDS=900`,
   the production setting for every service). Request batching, polling
@@ -14,13 +124,39 @@
   earlier segment where that run stopped and starts a new one where the restart
   began, so the gap shows in the names. Recorders finalize their open segments on SIGINT and
   SIGTERM, and on start finalize any segment a crashed run left open.
-- A live-only recorder must exit with an error when any required connection
+- For a live-only recorder using the shared [in-process reconnect policy](../operations/recorder-setup/README.md#reconnects),
+  test that each loss invalidates every affected book in the archive and live
+  stream, a new image seeds it again, and exhausting the retry limit stops
+  the recorder. Document how to identify gaps within a segment.
+- Other live-only recorders must exit with an error when any required connection
   closes (including a WebSocket Close frame), fails or times out. Multiple
   sockets may share a process if each has independent liveness checks and any
   failure stops the whole recorder. Test that closing one socket while another
   remains healthy ends the process and finalizes all open segments. Use
   separate units when independent restarts matter. See
   [Connections](../architecture/recording.md#connections).
+- On multiplexed streams, test one stalled market while another remains
+  active. For continuous depth streams, track progress per market. Pongs,
+  trades and duplicate depth IDs cannot establish book freshness. For
+  markets that can legitimately go quiet, document how to verify freshness.
+- Publish periodic live images of a recorder's local level book with
+  `MarketDataUpdate::recorder_book_snapshot` (`RecorderBookSnapshot`).
+  Use `MarketDataUpdate::book_snapshot` (`BookSnapshot`) for venue snapshots,
+  initial and recovery seeds from the venue, and empty invalidation markers.
+  Decode the live envelope and check `is_recorder_book_snapshot()`. Verify
+  that a valid feed skips the periodic image, applies the invalidation and
+  accepts the recovery seed. See [Two kinds of snapshot](../architecture/market-data-feeds.md#two-kinds-of-snapshot).
+- For off-chain synthetic book images, archive the image creation time and
+  use the last applied venue book receipt on the live envelope. Check that
+  independent trades neither postpone the silence deadline nor clear a
+  stale hold. Test a late join where a fresh trade precedes an old image.
+  The consumer must still check the image's age and keep stale depth invalid.
+  See [Feed Validity](../architecture/feed-validity.md).
+- For incremental books that skip periodic live images when valid, drop
+  a deletion in transit to the consumer. Deliver unrelated deltas and
+  expire the publisher sequence gap hold. Verify the feed stays invalid
+  until a nonempty full image removes the obsolete level. Test this separately
+  from a gap on the venue connection.
 - Order-by-order venues must also write a full book snapshot every minute,
   in their own snapshot stream (so also one segment per window), so replay can
   seed close to any start time.
@@ -83,7 +219,7 @@
   in `src/monte/market_data/_metadata_check_sources.py`, and refuse to start
   the recorder when a recorded contract's multiplier is missing or mismatched
   (e.g. via `check_contract_multipliers`).
-- Add a `SourceExchange` variant in `crates/engine/src/market_data.rs` and set
+- Add a `SourceExchange` variant in `crates/feed/src/source_exchange.rs` and set
   `caps_book_depth` (whether the venue only publishes top-N levels),
   `feed_waits_for_a_snapshot`, and `trades_lead_the_book`
   from live-recording measurements (documenting `trades_lead_the_book` in
@@ -128,6 +264,11 @@
   stream section of `docs/architecture/market-data-correctness.md`. The one
   exception is the on-chain proposed channel, which can publish an abandoned
   proposal's updates before resyncing; keep it to the shared engine.
+- Decode a real live envelope and compare update headers and payloads
+  with replay. Include two same-side prints with different venue timestamps
+  in one socket read. Both timestamps must survive batching. Account for
+  the expected clock and source event type differences on synthetic images.
+  Replay can retain the ordinary `BookSnapshot` type for archived images.
 - Add the recorder's on-disk layout of market directories to
   `classify_partition` in `src/monte/market_data/catalog.py`. It, like
   replay, names a market from its segments' headers, then from its market
@@ -138,38 +279,115 @@
   `src/monte/deployment/recorded_instruments.py`,
   `src/monte/deployment/services.py`, `src/monte/deployment/cpu_isolation.py`,
   and `supportedExchanges` in `data-dashboard/index.html`.
-- Validate against a live recording before opening a PR: commit a short live
-  fixture under `tests/fixtures/market_data/<venue>/`, run `feed_replay` on a
-  few seconds of data and inspect the output to confirm it matches
-  expectations:
-  - book granularity: level books do not print `orders=[...]`, while
-    order-by-order books do print real venue order IDs (no stray
-    `aggregate:...` entries) whose quantities sum to `total`;
-  - timestamps: `timestamp` is monotonic in the right unit (nanoseconds) and
-    `venue_timestamp` is populated where the venue provides one;
-  - book state and updates: both sides populate promptly with plausible depth
-    and spreads. Investigate crosses (`best_bid > best_ask`) and locks
-    (`best_bid == best_ask`). Preserve locks when the venue legitimately
-    publishes them, as [Pendle LOB](../venues/market-data/pendle-lob.md) does.
-    Document the exception and test that the Feed stays valid. Check that
-    `qty_before`/`qty_after` match the transition and zero-quantity levels
-    are removed;
-  - units and trades: prices, book quantities, and `trade_size` are in the
-    expected quote/base units (e.g. contract multipliers applied), and
-    `trade_side` is the aggressor side (`Buy` near/at ask, `Sell` near/at bid,
-    and reducing opposite-side liquidity in the same packet for combined
-    trade+book feeds);
-  - update types, metadata, and packets: `update_type` and `source_event_type`
-    match the feed model, venue-specific fields (such as on-chain
-    `block_number`/`transaction_index`/`log_index`/`transaction_hash` or
-    `trade_id`/`owner`/`maker`) are populated when available, and atomic venue
-    events stay grouped in one packet (`updates: N`).
-  When reporting back to the user on the integration, include a few packets of
-  `feed_replay` output so the normalized updates and resulting book can be
-  reviewed directly. Confirm deterministic replay and book/trade invariants (no
-  crossed books or unexplained locks, strictly ordered levels with bids descending
-  and asks ascending, trade notional/size reconciliation), and add a
-  `tests/test_<venue>_signal_sampling.py` fixture test.
+
+## Validation on recorded data
+
+Record an active window with the seed snapshot and incremental history
+needed to reproduce it. Save the raw messages or logs alongside the replayable
+archives for diagnosis. Record instrument, UTC window, source configuration,
+schema or contract version, and sequence or block boundaries. Include trades,
+book changes and meaningful state transitions. Commit a short live fixture
+under `tests/fixtures/market_data/<venue>/` before opening a PR.
+
+Use the same recording for the following checks. Run signal sampling on real
+data with `MONTE_CARGO_PROFILE=release`. Leave it unset for tests.
+
+### Reconstruct the book
+
+Inspect a few seconds of [feed replay](../core-workflow/feed-replay.md)
+before any downstream adjustments. Filters limit printed output while replay
+still applies all updates. Check the following.
+
+- book granularity: level books do not print `orders=[...]`, while
+  order-by-order books do print real venue order IDs (no stray
+  `aggregate:...` entries) whose quantities sum to `total`;
+- timestamps: `timestamp` is monotonic in the right unit (nanoseconds) and
+  `venue_timestamp` is populated where the venue provides one;
+- book state and updates: both sides populate promptly with plausible depth
+  and spreads. Investigate crosses (`best_bid > best_ask`) and locks
+  (`best_bid == best_ask`). Preserve locks when the venue legitimately
+  publishes them, as [Pendle LOB](../venues/market-data/pendle-lob.md) does.
+  Document the exception and test that the Feed stays valid. Check that
+  `qty_before`/`qty_after` match the transition and zero-quantity levels
+  are removed;
+- units and trades: prices, book quantities, and `trade_size` are in the
+  expected quote/base units (e.g. contract multipliers applied), and
+  `trade_side` is the aggressor side (`Buy` near/at ask, `Sell` near/at bid,
+  and reducing opposite-side liquidity in the same packet for combined
+  trade+book feeds);
+- update types, metadata, and packets: `update_type` and `source_event_type`
+  match the feed model, venue-specific fields (such as on-chain
+  `block_number`/`transaction_index`/`log_index`/`transaction_hash` or
+  `trade_id`/`owner`/`maker`) are populated when available, and atomic venue
+  events stay grouped in one packet (`updates: N`).
+
+Verify that values are finite, prices and trade sizes are positive and
+displayed quantities are nonnegative. Check unique levels or order IDs,
+descending bids, ascending asks, source ordering and gap recovery. Rule out
+duplicate trades and reconcile trade notional. Compare aggressor side
+with the immediately preceding book.
+Quantify and explain mismatches on separate streams with different delays.
+
+Require an uncrossed book with no unexplained locks. Inspect every lock
+and cross both within packets and at packet end. Include
+stale order removals from recorder logs because feed cleanup can mask a
+crossing. Trace anomalies to raw messages and report rates and examples for
+legitimate exceptions. Never hide anomalies by clipping or dropping rows.
+
+Where independent snapshots exist, compare BBO and depth at a matching
+sequence, block or timestamp, aligning units, depth limits and which side of
+the boundary event the snapshot represents. Investigate mismatches and
+state any alignment limits. Replay twice and compare counts and final state.
+
+### Verify Signal outputs
+
+Add `tests/test_<venue>_signal_sampling.py` with at least 200 meaningful
+rows per instrument. Use `BookSampler` and `TradeSampler` for packet-end
+observations, `intra_packet=True` for individual updates, and `ClockSampler`
+for quiet periods. Use `EOPSignalSampler` to isolate suspicious conditions.
+Include routine and anomalous cases. Check these outputs against feed replay
+at the same observation phase, allowing for tick and lot precision.
+
+- Sample best bid price and quantity and best ask quantity and price with
+  `BookField` (`BP`, `BQ`, `AQ`, `AP`). Check quantities against the book.
+  For a valid uncrossed book, verify `BP < AP`, midpoint `(BP + AP) / 2`
+  and spread `AP - BP` using expressions. Verify the denominator for bps.
+- Compare `TradeAttrImpulse` signed quantity and price with quantity, side
+  and raw trades. Check aggressor sign, repeated trades, packet accumulation
+  and reset timing for dropped or double-counted prints.
+- Sample bid and ask `PriceForNotional` at several depths. For jointly valid
+  samples using the same metric, increasing size cannot raise the bid
+  execution price or lower the ask execution price. Verify invalidation or
+  clamping on insufficient depth and check for stale outputs on missing data.
+- Check `MarketDataCounter` packet and update counts against replay, including
+  resets and synthetic events.
+
+Follow [fixture review](../core-workflow/testing.md#reviewing-a-fixture-diff).
+Explain every changed row, column, timestamp and value before accepting it.
+
+### Reconcile hourly market stats
+
+Run the [hourly market stats job](../operations/market-stats.md#local-usage)
+locally or reuse `market_stats_signals` and `market_stats_signal_sampling_spec`
+in `src/monte/market_stats/hourly_market_stats.py`. This check requires no
+database upload or rollout. Cover active and quiet hours and multiple hour
+boundaries when available.
+
+Reconcile each hour's single `EndSampler` row with the underlying events and
+clock samples. Exclude warm-up and check counter baselines at hour boundaries.
+
+- Check trade counts, base volume, price range and notional, especially for
+  multi-trade packets. Buy and sell notional should sum to total notional
+  within numeric tolerance. Compare independent volume summaries where
+  windows and definitions agree.
+- Verify BBO and depth spreads at the configured clock interval (default
+  60 seconds) for all `TARGET_NOTIONALS`. Compare depths on jointly valid
+  samples. Hourly averages can differ in ordering when coverage varies.
+  Missing depth throughout the hour should yield a missing statistic.
+  Report coverage and initialization gaps separately from quiet periods.
+
+## Profiling and delivery
+
 - Profile the new parser and replay path before opening a PR: run a 5-minute
   `signal_sampling` job on a live recording of an active instrument on the new
   venue, invoking a representative set of standard Signals on that instrument:
@@ -204,6 +422,21 @@
   Link it from `docs/venues/market-data/README.md`, the venue table in `docs/README.md`,
   and the sidebar in `apps/docs/.vitepress/config.mts`.
 
+### Tests and handoff
+
+Run parser and replay tests, all signal sampling tests and, when changing
+hourly integration or aggregation, the hourly stats tests. Follow the
+[testing workflow](../core-workflow/testing.md#suites) for simulation
+fixtures and full suites. Before opening a PR run `cargo test --workspace`
+first, then `PYTHONPATH=src python3 -m unittest discover -s tests`.
+
+Report supported versions, recording and fixture locations, reproduction
+commands and a few packets of `feed_replay` output. Include snapshot comparisons,
+book and Signal checks, hourly findings and remaining limitations. Preserve
+timestamps and source IDs for anomalies. Resolve discrepancies or explain
+them with evidence from source semantics. If access or a snapshot is missing,
+identify which checks remain unverified.
+
 ## PR description
 
 Include the following in the PR description.
@@ -235,7 +468,7 @@ capability is absent or unknown.
 | --- | --- |
 | **Products & IDs** | Supported products and an instrument ID example for each. |
 | **Book** | Book model, streams, cadence, snapshot source, depth limits and overlays. |
-| **Trades vs. book** | Which stream leads and how the Engine applies trades to the book. |
+| **Trades vs. book** | Which stream leads, how the Engine applies trades to the book and which prints bypass visible depth. |
 | **Per-event updates** | Separately for book and trades, whether updates represent individual events, batches or sampled state. |
 | **Same-event correlation** | Which IDs or sequence ranges link rows within or across streams, and where matching is ambiguous. |
 | **Venue time ⇒ distinct event** | Whether a venue timestamp identifies a single event and where batching, precision or fallback clocks break that assumption. |

@@ -104,12 +104,119 @@ impl Quoter {
         )
     }
 
+    /// Whether a limit order can rest at `price`. A `PENDLELOB` order rests at
+    /// an implied rate, which only a price below 1 has.
+    fn can_rest_at(&self, price: f64) -> bool {
+        price > 0.0 && (price < 1.0 || !self.params.instrument.as_str().starts_with("PENDLELOB."))
+    }
+
     fn price_grid(&self, ctx: &ActorContext) -> f64 {
         self.level_spacing.unwrap_or(ctx.tick_size)
     }
 }
 
 impl Actor for Quoter {
+    fn cancel_side_on_blocked_submit(&self) -> bool {
+        // A missing ladder level can be a refill. Cancelling by side could
+        // then remove a different level that is still at its desired price.
+        self.num_levels == 1 && self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel
+    }
+
+    fn hold_range(
+        &self,
+        fair: f64,
+        position: f64,
+        tick: f64,
+        rules: crate::OrderSizeRules,
+        orders: &[RestingOrder],
+    ) -> Option<std::ops::RangeInclusive<f64>> {
+        if self.num_levels != 1
+            || self.price_change_mode != QuoterPriceChangeMode::CancelAndSubmit
+            || self.params.global_skew.is_some()
+            || !(fair > 0.0 && fair.is_finite() && position.is_finite())
+        {
+            return None;
+        }
+        let grid = self.level_spacing.unwrap_or(tick);
+        if !(grid > 0.0 && grid.is_finite()) {
+            return None;
+        }
+        let mut bid = None;
+        let mut ask = None;
+        for order in orders {
+            let slot = match order.side {
+                Side::Buy => &mut bid,
+                Side::Sell => &mut ask,
+            };
+            if slot.replace(order.price).is_some()
+                || order.status != ActorOrderStatus::Resting
+                || !(order.remaining_quantity <= self.params.quantity && order.price > 0.0)
+            {
+                return None;
+            }
+        }
+        let edges = skewed_edges(&self.params, position, None);
+        let sides = [
+            (Side::Buy, bid, edges.buy_edge_bps),
+            (Side::Sell, ask, edges.sell_edge_bps),
+        ];
+        for (side, price, edge) in sides {
+            if price.is_some()
+                != side_allowed(
+                    side,
+                    &self.params,
+                    crate::StrategyMode::Normal,
+                    position,
+                    None,
+                    0.0,
+                )
+                || !(edge.abs() < 10_000.0)
+            {
+                return None;
+            }
+        }
+
+        // Use the same floating point comparisons and rounding as sync_limit_side.
+        // For positive prices each side's hold region is an interval: desired
+        // price increases with fair value, and resting edge is monotone. A
+        // minimum notional only raises the lower bound. Stop before repricing,
+        // where post-only checks would depend on the book.
+        let holds = |value: f64| {
+            sides.iter().all(|&(side, resting, edge)| {
+                let Some(price) = resting else { return true };
+                let desired = match side {
+                    Side::Buy => round_down_to_tick(value * (1.0 - edge / 10_000.0), grid),
+                    Side::Sell => round_up_to_tick(value * (1.0 + edge / 10_000.0), grid),
+                };
+                let current = edge_bps(side, price, value);
+                let (outward, inward) = self.maintain_band_bps(edge);
+                self.can_rest_at(desired)
+                    && desired.is_finite()
+                    && tradable(self.params.quantity, desired, &rules) > 0.0
+                    && current >= outward
+                    && (current <= inward || !improves_quote(side, price, desired))
+            })
+        };
+        if !holds(fair) {
+            return None;
+        }
+        // Only return tested interior endpoints. A truncated interval costs
+        // another evaluation but never suppresses a price change.
+        let boundary = |mut outside: f64| {
+            let mut inside = fair;
+            for _ in 0..14 {
+                let mid = inside + (outside - inside) * 0.5;
+                if holds(mid) {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            inside
+        };
+        Some(boundary(fair * 0.99)..=boundary(fair * 1.01))
+    }
+
     fn id(&self) -> &ActorId {
         &self.params.id
     }
@@ -189,6 +296,13 @@ impl Actor for Quoter {
             {
                 self.on_signal_update(ctx)
             }
+            // A refused cancel can leave the old order resting beside its
+            // replacement. Evaluating the side again cancels it.
+            ActorOrderEventKind::CancelRejected { .. }
+                if self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit =>
+            {
+                self.on_signal_update(ctx)
+            }
             _ => Vec::new(),
         }
     }
@@ -224,7 +338,7 @@ impl Quoter {
             Side::Buy => round_down_to_tick(raw_price, self.price_grid(ctx)),
             Side::Sell => round_up_to_tick(raw_price, self.price_grid(ctx)),
         };
-        if !(price > 0.0) {
+        if !self.can_rest_at(price) {
             self.cancel_side(ctx, side, intents);
             return;
         }
@@ -277,12 +391,35 @@ impl Quoter {
             }
         }
 
-        let resting = preferred_resting_order(&ctx.resting_orders, side);
-        let Some(resting) = resting else {
+        // With one order per side there is no other candidate to prefer
+        // or cancel. Keep the usual status and acknowledgement checks below.
+        let (preferred, unique) = match ctx.resting_orders.as_ref() {
+            [a, b] if a.side != b.side => (Some(if a.side == side { a } else { b }), true),
+            orders => (preferred_resting_order(orders, side), false),
+        };
+        let Some(mut resting) = preferred else {
             self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
             return;
         };
-        if resting.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit {
+        let must_wait_for_ack = |order: &RestingOrder| {
+            order.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit
+        };
+        if !unique && self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit {
+            // After a refused cancel, either order can match the desired quote
+            // if fair value moved again. Only wait on a stale submit if neither does.
+            resting = side_orders(ctx, side)
+                .find(|order| {
+                    active_replacement_status(order.status)
+                        && same_grid_value(order.price, desired_price)
+                        && order.remaining_quantity <= desired_quantity
+                })
+                .or_else(|| side_orders(ctx, side).find(|order| must_wait_for_ack(order)))
+                .unwrap_or(resting);
+            let others = side_orders(ctx, side)
+                .filter(|order| order.internal_order_id != resting.internal_order_id);
+            self.cancel_orders(ctx, others, intents);
+        }
+        if must_wait_for_ack(resting) {
             return;
         }
 
@@ -520,12 +657,8 @@ fn same_grid_value(a: f64, b: f64) -> bool {
 }
 
 fn same_quote(order: &RestingOrder, desired_price: f64, desired_quantity: f64) -> bool {
-    nearly_equal(order.price, desired_price)
-        && nearly_equal(order.remaining_quantity, desired_quantity)
-}
-
-fn nearly_equal(left: f64, right: f64) -> bool {
-    (left - right).abs() <= 1e-9
+    same_grid_value(order.price, desired_price)
+        && (order.remaining_quantity - desired_quantity).abs() <= 1e-9
 }
 
 fn has_pending_submit(ctx: &ActorContext, side: Side) -> bool {

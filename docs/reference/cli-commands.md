@@ -67,7 +67,7 @@ One signal sampling test:
 
 ```sh
 PYTHONPATH=src python3 -m unittest \
-  tests.test_signal_sampling.SignalSamplingSpecTests.test_kuru_monusdc_bbo_csv_signal_sampling_uses_rust_engine
+  tests.test_signal_sampling.SignalSamplingSpecTests.test_coinbase_monusd_bbo_csv_signal_sampling_uses_rust_engine
 ```
 
 Regenerate a simulation fixture on purpose. This writes to the output paths in
@@ -95,6 +95,8 @@ cargo run -q -p monte-signal-sampling --bin signal_sampling -- \
 - Without `--spec`, the spec JSON is read from stdin.
 - Without `--output-path`, the spec must contain an `output_path` inside
   `SIGNAL_SAMPLING_ROOT` or a `name` resolvable under `SIGNAL_SAMPLING_ROOT`.
+- `--format npy` writes [NumPy arrays](../core-workflow/signal-sampling.md#npy-output)
+  into the directory `--output-path` names, instead of a CSV file.
 
 Build a trace JSON for Signal Viewer:
 
@@ -151,7 +153,7 @@ Outputs (each CSV only when the spec's `output` gives its path):
 - `fills.csv`: fills, with the same columns as `responses.csv`.
 - `states.csv`: one row per strategy mode change, with PnL, drawdown, and
   fair value validity.
-- stdout JSON: single-case runs have top-level `pnl`, `closed_usd`, and
+- stdout JSON: single-case runs have top-level `num_actions`, `pnl`, `closed_usd`, and
   `instr_stats`; batch runs have a top-level `strategies` map keyed by case
   name. An `output` `summary_json` path also writes it to a file.
 
@@ -188,7 +190,7 @@ Focus around a fill:
 ```sh
 PYTHONPATH=src python3 scripts/signal_sampling/signal_viewer_sim.py \
   kuru2_monusdc_20261204 \
-  --around-fill 44 \
+  --around-fill 203 \
   --before 1s \
   --after 250ms \
   --port 8765
@@ -198,7 +200,15 @@ Useful flags:
 
 - `--refresh-cache`: rebuild the trace after changing market data, strategy
   JSON, or viewer options.
-- `--source-from-cloud`: fetch required partitions before building the trace.
+- `--source-from-cloud --colo fal`: fetch the required partitions of that colo's
+  recordings before building the trace. Selecting a colo overrides the saved
+  market data root and uses `/data/market_data/fal` in this example. To use a
+  custom tree, pass `--market-data-root /custom/fal` with the matching colo.
+  Relative market data paths start at the directory where you run the command.
+  Each colo has its own trace cache. Choosing a different colo from the
+  simulation can change packet arrival times and reconstructed signal values.
+- `--catalog-root` overrides `MARKET_DATA_CATALOG_ROOT` for cached manifests.
+  The viewer appends the selected colo unless the directory already ends in it.
 - `--actions-csv`, `--fills-csv`: override simulation CSV paths.
 - `--print-config`: show inferred inputs without starting the server.
 
@@ -371,10 +381,10 @@ PYTHONPATH=src python3 scripts/market_data/hourly_market_stats.py \
   --format csv
 ```
 
-Volume-only and spread-only jobs take the same shape:
+To report only the average spread for a fixed quantity, use the spread-only job,
+which takes the same shape:
 
 ```sh
-PYTHONPATH=src python3 scripts/market_data/hourly_volume.py --help
 PYTHONPATH=src python3 scripts/market_data/hourly_spread.py --help
 ```
 
@@ -416,14 +426,15 @@ cargo run -q -p monte-runtime --bin monte_bot -- \
 
 Onboard a KURU2 strategy's trading key for Kuru Relay (owner grant plus
 EIP-7702 delegation, in one Relay request). The env file holds `RPC_URL`,
-`KURU2_OWNER_PRIVATE_KEY`, and `STRATEGY_PRIVATE_KEY`; run it where the owner
-key lives, not on the trading host. Without `--submit` it only checks and
-prints the plan. See
-[Kuru2 Live](../venues/order-entry/kuru2.md):
+`KURU2_OWNER_ADDRESS` and `STRATEGY_PRIVATE_KEY`. Use a reviewed binary on
+a trusted administration host and keep the owner key on a hardware wallet.
+Without `--submit` the tool only checks and prints the plan. For a new grant,
+choose a positive number of days under your account policy and follow the
+[owner signing procedure](../venues/order-entry/kuru2.md).
 
 ```sh
-cargo run -q -p monte-runtime --bin kuru2_onboard -- \
-  --secrets-env /path/to/onboard.env --submit
+kuru2_onboard \
+  --secrets-env "$HOME/.config/monte/onboard.env" --submit --expiry-days "$DAYS"
 ```
 
 ## Related Docs

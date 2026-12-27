@@ -1,6 +1,5 @@
 use super::*;
 use crate::recorder_common::{AvroCodecChoice, now_timestamp_ns};
-use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::sequenced_obu::{CategoryApp, MarketConfig, ObuConfig};
 use apache_avro::{Reader, Schema, types::Value};
@@ -94,6 +93,7 @@ fn test_schema() -> &'static Schema {
 
 #[tokio::test]
 async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("spot-and-perp");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -234,7 +234,7 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: None,
         run_seconds: Some(Duration::from_millis(300)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: None,
@@ -255,6 +255,10 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
     // Verify Avro header carries market_definition and eventTimestampNs is preserved
     let spot_files = find_avro_files(&data_dir.join("spot"));
     assert_eq!(spot_files.len(), 1);
+    let raw = crate::test_env::archived_rows(&spot_files[0]);
+    assert_eq!(raw[0]["firstUpdateId"], 100);
+    assert_eq!(raw[1]["firstUpdateId"], 101);
+    assert!(raw[2]["firstUpdateId"].is_null());
     let reader = Reader::new(File::open(&spot_files[0]).unwrap()).unwrap();
     let header_def = std::str::from_utf8(
         reader
@@ -408,6 +412,7 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
 
 #[tokio::test]
 async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("gap-resync");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -473,7 +478,7 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: None,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -518,8 +523,7 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
 
 #[tokio::test]
 async fn exits_with_error_on_websocket_close_frame() {
-    // With in-process reconnects off, a Close frame ends the recorder.
-    let _env = crate::test_env::env_guard(&[(RECONNECT_LIMIT_ENV, Some("0"))]);
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("ws-close");
     let data_dir = root.join("kucoin");
 
@@ -540,7 +544,7 @@ async fn exits_with_error_on_websocket_close_frame() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: None,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -691,6 +695,7 @@ fn config_from_env_filters_category_and_validates_depth() {
 
 #[tokio::test]
 async fn arbitrates_depth1_bbo_over_increment_10ms() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("bbo-arbitrate");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -794,7 +799,7 @@ async fn arbitrates_depth1_bbo_over_increment_10ms() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: Some(config::DEFAULT_FAST_OBU_DEPTH.to_string()),
         run_seconds: Some(Duration::from_millis(250)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -856,6 +861,7 @@ fn fast_obu_depth_env_supports_none_and_rejects_invalid() {
 
 #[tokio::test]
 async fn increment_gap_keeps_depth1_bbo_live_and_resubscribes_increment_only() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("gap-live-bbo");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -962,7 +968,7 @@ async fn increment_gap_keeps_depth1_bbo_live_and_resubscribes_increment_only() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: Some(config::DEFAULT_FAST_OBU_DEPTH.to_string()),
         run_seconds: Some(Duration::from_millis(150)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),

@@ -158,6 +158,7 @@ fn parses_book_snapshot_delta_trades_heartbeat_and_errors() {
 
 #[test]
 fn sequence_gap_triggers_resubscribe_and_three_gaps_bail() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("gaps");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -166,7 +167,7 @@ fn sequence_gap_triggers_resubscribe_and_three_gaps_bail() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTCUSD-PERP", MarketKind::Perp, "BTCUSDP")],
@@ -241,6 +242,7 @@ fn sequence_gap_triggers_resubscribe_and_three_gaps_bail() {
 
 #[tokio::test]
 async fn records_from_fake_websocket_and_replays_from_segment_header() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("e2e");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -327,7 +329,7 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: Some(Duration::from_millis(400)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Zstandard { level: 0 },
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -382,6 +384,7 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
 
 #[tokio::test]
 async fn close_frame_exits_with_error() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("close_frame");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -401,7 +404,7 @@ async fn close_frame_exits_with_error() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -418,6 +421,7 @@ async fn close_frame_exits_with_error() {
 
 #[test]
 fn write_due_images_emits_minute_snapshot_without_venue_time() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("minute_image");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -426,7 +430,7 @@ fn write_due_images_emits_minute_snapshot_without_venue_time() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -515,16 +519,7 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
                 std::thread::sleep(Duration::from_millis(20));
             }
 
-            let envelopes: Vec<_> = payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|payload| {
-                    crate::live_consume::parse_market_data_envelope(payload)
-                        .ok()
-                        .flatten()
-                })
-                .collect();
+            let envelopes = crate::test_env::decoded_envelopes(&payloads);
             assert_eq!(envelopes.len(), 2, "expected initial snapshot + minute image");
             assert_eq!(
                 envelopes[1].meta.received_ts_ns,
@@ -558,6 +553,7 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
 
 #[tokio::test]
 async fn refresh_config_hot_adds_new_market() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("refresh");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -566,7 +562,7 @@ async fn refresh_config_hot_adds_new_market() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -675,6 +671,7 @@ fn run_from_env_resolves_rest_and_records_segment() {
 
 #[test]
 fn book_snapshot_strips_zero_size_levels_from_book_and_replay() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("zero_size_snapshot");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -683,7 +680,7 @@ fn book_snapshot_strips_zero_size_levels_from_book_and_replay() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -760,7 +757,7 @@ fn live_envelopes_carry_spot_and_perp_market_types() {
                 book_update_frequency_ms: 10,
                 subscribe_delay: Duration::ZERO,
                 run_seconds: None,
-                segment_duration: Some(Duration::from_secs(900)),
+                segment_duration: crate::test_env::ONE_SEGMENT,
                 initial_lookback: Duration::from_secs(5),
                 avro_codec: AvroCodecChoice::Null,
                 markets: vec![

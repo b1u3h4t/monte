@@ -57,6 +57,45 @@ pub fn recorded_size_rules(
         .map(Some)
 }
 
+/// Phoenix symbols may be relisted with a different lot grid. A simulation
+/// uses one set of rules and must stay within one listing.
+pub fn recorded_phoenix_size_rules(
+    market_data_root: &Path,
+    instrument: &str,
+    start: u64,
+    end: u64,
+) -> Result<Option<RecordedSizeRules>> {
+    use super::recorded_markets::market_dir_name;
+    use crate::avro_files::{discover_avro_files, parse_avro_file_name};
+    let root = market_data_root.join("phoenix/events");
+    let Some(dir) = market_dir_name(&root, instrument)? else {
+        return Ok(None);
+    };
+    let (start, end) = (i64::try_from(start)?, i64::try_from(end)?);
+    let mut selected = None;
+    for path in discover_avro_files(&root.join(dir), start, end)? {
+        let window = parse_avro_file_name(&path).context("invalid Phoenix segment name")?;
+        if window.start_ns >= end || window.stop_ns.is_some_and(|stop| stop <= start) {
+            continue;
+        }
+        let definition = super::phoenix::definition(&path)?;
+        anyhow::ensure!(
+            definition.instrument == instrument,
+            "wrong instrument in {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            selected.as_ref().is_none_or(|prior| prior == &definition),
+            "{instrument} market definition changed during replay at {}",
+            path.display()
+        );
+        selected = Some(definition);
+    }
+    selected
+        .map(|definition| phoenix_rules(&serde_json::to_value(definition)?))
+        .transpose()
+}
+
 /// Native trading rules carried in a Kraken Futures segment header.
 /// Older recordings predate Maker Protection metadata.
 pub fn recorded_kraken_futures_definition(
@@ -132,6 +171,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         return Ok(None);
     };
     let (stream, read): (&str, ReadRules) = match venue {
+        "ASTER" => ("aster/events", aster_rules),
         "AFPERPS" => ("afperps/order_events", afperps_rules),
         "KURU2" => ("kuru2/incremental", kuru2_rules),
         "KURU1" | "KURU" => ("kuru/incremental", kuru_rules),
@@ -155,6 +195,9 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "BYBIT" => ("bybit/spot/events", bybit_rules),
         "COINBASE" => ("coinbase/events", coinbase_rules),
         "ONDO" => ("ondo/perp/events", quantity_step_rules),
+        "BULLET" => ("bullet/perp/events", quantity_step_rules),
+        "GUM" => ("gum/perp/events", quantity_step_rules),
+        "PHOENIX" => ("phoenix/events", phoenix_rules),
         "QFEX" => ("qfex/events", quantity_step_rules),
         "TRAVIX" => ("travix/events", quantity_step_rules),
         "EDGEX" => ("edgex/perp/events", step_and_minimum_rules),
@@ -263,8 +306,24 @@ fn hellotrade_rules(definition: &Value) -> Result<RecordedSizeRules> {
     })
 }
 
+/// Whole steps of `quantity_step` from Phoenix Eternal's `MarketDefinition`.
+/// Supports both fractional steps (e.g. `"0.001"`) and multi-unit lots (e.g. `"10"`).
+fn phoenix_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let size_units = decimal_field(definition, "quantity_step")?
+        .map(|step| {
+            (step.is_finite() && step > 0.0)
+                .then(|| units_per_step(step).unwrap_or(1.0 / step))
+                .with_context(|| format!("quantity_step {step} is not a positive number"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units,
+        min_notional: None,
+        min_quantity: None,
+    })
+}
 /// Whole steps of `quantity_step`, `min_notional`, and `min_quantity`, all
-/// decimal text in Ondo, QFEX and Travix's `MarketDefinition`.
+/// decimal text in Gum, Ondo, QFEX and Travix's `MarketDefinition`.
 fn quantity_step_rules(definition: &Value) -> Result<RecordedSizeRules> {
     step_and_min_rules(definition, "quantity_step", "min_quantity", "min_notional")
 }
@@ -333,6 +392,21 @@ fn atlas_rules(definition: &Value) -> Result<RecordedSizeRules> {
         size_units: Some(units_per_step(lot).unwrap_or(1.0 / lot)),
         min_notional,
         min_quantity,
+    })
+}
+
+/// Aster USD-M perpetuals: whole steps of `qty_step`. Supports markets with
+/// `qty_step > 1` (e.g. `10` or `100`) via fractional `size_units = 1.0 / step`.
+fn aster_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let step = decimal_field(definition, "qty_step")?.context("has no qty_step")?;
+    anyhow::ensure!(
+        step.is_finite() && step > 0.0,
+        "qty_step {step} is not a positive finite number"
+    );
+    Ok(RecordedSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_notional: None,
+        min_quantity: None,
     })
 }
 
@@ -496,8 +570,8 @@ fn step_and_min_rules(
 ) -> Result<RecordedSizeRules> {
     let size_units = match decimal_field(definition, step_field)? {
         Some(step) => Some(
-            units_per_step(step)
-                .with_context(|| format!("{step_field} {step} is not one over a whole number"))?,
+            size_units_for_step(step)
+                .with_context(|| format!("{step_field} {step} is neither 1/N nor a whole number"))?,
         ),
         None => None,
     };
@@ -521,13 +595,20 @@ fn decimal_field(definition: &Value, field: &str) -> Result<Option<f64>> {
         .transpose()
 }
 /// `1 / step` when it is a whole number, as `100_000_000` for 0.00000001:
-/// the `size_units` of a size grid of `step`. `None` for a step no
-/// `size_units` can express, such as 0.3 or 10. Live trading reads a venue's
-/// step through this too, so the two size by the same grid.
+/// the `size_units` of a size grid of `step`. `None` for any other step, such
+/// as 0.3 or 10. Live trading reads a venue's step through this too, so the
+/// two size by the same grid.
 pub fn units_per_step(step: f64) -> Option<f64> {
     let units = 1.0 / step;
     let whole = units.round();
     (step > 0.0 && whole >= 1.0 && (units - whole).abs() <= whole * 1e-9).then_some(whole)
+}
+
+/// [`units_per_step`], or `1 / step` for a whole step above one, as 0.01 for
+/// Bybit's `1000PEPEUSDT`, sized in steps of 100. `None` for any other step,
+/// such as 0.3.
+pub fn size_units_for_step(step: f64) -> Option<f64> {
+    units_per_step(step).or_else(|| (step > 1.0 && step.fract() == 0.0).then(|| 1.0 / step))
 }
 
 /// A field written as a decimal string, as a chain integer too wide for a
@@ -915,6 +996,21 @@ mod tests {
                 min_quantity: Some(0.001),
             }
         );
+        // 1000PEPEUSDT trades in steps of 100.
+        assert_eq!(
+            bybit_rules(&json!({
+                "qty_step": "100",
+                "min_order_qty": "100",
+                "min_notional": "5"
+            }))
+            .unwrap(),
+            RecordedSizeRules {
+                size_units: Some(0.01),
+                min_notional: Some(5.0),
+                min_quantity: Some(100.0),
+            }
+        );
+        assert!(bybit_rules(&json!({"qty_step": "0.3"})).is_err());
         // Schema v1 definition without min_order_qty / min_notional still reads qty_step.
         assert_eq!(
             bybit_rules(&json!({"qty_step": "0.1"})).unwrap(),
@@ -1057,6 +1153,26 @@ mod tests {
                 size_units: Some(0.01),
                 min_notional: Some(10.0),
                 min_quantity: Some(100.0),
+            }
+        );
+    }
+
+    #[test]
+    fn aster_rules_support_fractional_and_integer_qty_steps() {
+        assert_eq!(
+            aster_rules(&json!({"qty_step": "0.001"})).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(1_000.0),
+                min_notional: None,
+                min_quantity: None,
+            }
+        );
+        assert_eq!(
+            aster_rules(&json!({"qty_step": "10"})).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(0.1),
+                min_notional: None,
+                min_quantity: None,
             }
         );
     }

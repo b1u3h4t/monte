@@ -1,6 +1,7 @@
 """Signal specification builders grouped by market-data domain."""
 
 from .book import (
+    BookActivityImpulse,
     BookField,
     Microprice,
     Midpoint,
@@ -13,9 +14,11 @@ from .component import (
     Accumulator,
     Aggregate,
     BollingerBand,
+    RollingRank,
     Cond,
     Constant,
     EMA,
+    EWCovariance,
     Expression,
     Hold,
     Invalid,
@@ -23,6 +26,7 @@ from .component import (
     Now,
     PreviousPacket,
     TimeClock,
+    TimeLag,
     TreeEnsemble,
     VolumeClockedEMA,
     WeightedEMA,
@@ -41,6 +45,7 @@ from .signal import JsonObject, Signal
 from .trade import (
     AggressorTradeImpulse,
     TradeAttrImpulse,
+    TradeImpactImpulse,
     TradePacketAccumulatorImpulse,
 )
 
@@ -49,11 +54,14 @@ __all__ = [
     "Aggregate",
     "BlockchainAttr",
     "BollingerBand",
+    "RollingRank",
+    "BookActivityImpulse",
     "BookField",
     "CandleField",
     "Cond",
     "Constant",
     "EMA",
+    "EWCovariance",
     "Expression",
     "ExternalScalar",
     "Hold",
@@ -73,9 +81,11 @@ __all__ = [
     "SIGNAL_MODULES_ENV",
     "Signal",
     "TimeClock",
+    "TimeLag",
     "TimeToExpiry",
     "AggressorTradeImpulse",
     "TradeAttrImpulse",
+    "TradeImpactImpulse",
     "TradePacketAccumulatorImpulse",
     "TreeEnsemble",
     "VolumeClockedEMA",

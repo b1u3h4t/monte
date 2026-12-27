@@ -109,7 +109,7 @@ impl OnchainReplay for PendleReplay {
         &self,
         _root: &Path,
         book: &mut PendlePoolBook,
-        last_position: Option<Self::Position>,
+        last_position: &mut Option<Self::Position>,
         start_ns: i64,
     ) -> Result<Option<MarketDataPacket>> {
         let Some(snapshot) = self.snapshots.get(&start_ns) else {
@@ -122,17 +122,23 @@ impl OnchainReplay for PendleReplay {
         if book.pool().expiry == 0 {
             let seeded = self.seed(snapshot.clone())?;
             *book = seeded.book;
+            *last_position = Some(seeded.position);
             return Ok(Some(MarketDataPacket::new(vec![seeded.snapshot])));
         }
         let snap_state = from_stored_snapshot(snapshot)?;
         let emit_ts = u64::try_from(start_ns)?;
+        let snap_pos = (snap_block, u64::MAX);
+        *last_position = Some(last_position.map_or(snap_pos, |prev| prev.max(snap_pos)));
         Ok(book
             .refresh(snap_state, emit_ts, snap_block)
             .map(|update| MarketDataPacket::new(vec![update])))
     }
 }
 
-fn resolve_archived_market(root: &Path, instrument: &InstrumentId) -> Result<PendleMarket> {
+pub(super) fn resolve_archived_market(
+    root: &Path,
+    instrument: &InstrumentId,
+) -> Result<PendleMarket> {
     let chain = instrument_chain_segment(instrument).with_context(|| {
         format!("{VENUE} instrument {instrument} must have format {VENUE}.<chain_id>.<symbol>")
     })?;

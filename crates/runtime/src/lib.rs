@@ -33,10 +33,12 @@ pub mod hyperliquid;
 pub mod kraken;
 pub mod lighter;
 pub(crate) mod live_feed_health;
-pub mod markout_mark;
+pub(crate) mod markouts;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
+pub(crate) mod own_order_valuation;
+pub mod phoenix;
 pub mod output_access;
 pub mod polymarket;
 pub mod kalshi;
@@ -139,7 +141,7 @@ where
     }
     let events = kuru_market_data_order_fill_events(
         packet,
-        runner.engine.order_manager.orders().values().collect(),
+        runner.engine.order_manager.ordered_values().collect(),
     )
     .map_err(StrategyRunnerError::Strategy)?;
     if events.is_empty() {
@@ -424,6 +426,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Kraken(_) => SourceExchange::Kraken,
         VenueConfig::Lighter(_) => SourceExchange::Lighter,
         VenueConfig::Okx(_) => SourceExchange::Okx,
+        VenueConfig::Phoenix(_) => SourceExchange::Phoenix,
         VenueConfig::Based(_) => SourceExchange::Based,
         VenueConfig::Binance(_) => SourceExchange::Binance,
         VenueConfig::Bitget(_) => SourceExchange::Bitget,
@@ -556,8 +559,8 @@ pub fn build_strategy_engine_with_prod_strategy_id(
 /// instruments start flat), with each venue's `order_rules` for its
 /// instrument (unlisted instruments have none). Live, both come from the
 /// venues at startup; see [`venue_position`] and [`order_rules`]. Its
-/// signals include each traded instrument's markout mark; see
-/// [`markout_mark`].
+/// signals include the default PnL mark of a strategy that sets none; see
+/// [`monte_strategy::pnl_mark`].
 pub fn build_strategy_engine_starting_at(
     config: &RuntimeConfig,
     signal_registry: &SignalRegistry,
@@ -571,7 +574,7 @@ pub fn build_strategy_engine_starting_at(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        true,
+        ExecutionMode::Live,
     )
 }
 
@@ -591,8 +594,26 @@ pub(crate) fn build_live_sim_strategy_engine(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        false,
+        ExecutionMode::Simulated,
     )
+}
+
+/// Only for runners that consume final Actor valuations and do not expose
+/// intermediate Signal notifications. PnL marks must remain eager.
+fn configure_packet_valuations(engine: &mut StrategyEngine) {
+    engine.market_data.signal_graph.configure_packet_valuations(
+        engine
+            .strategy
+            .actors()
+            .iter()
+            .flat_map(|actor| actor.valuations()),
+        engine.pnl_mark_signals.values(),
+    );
+}
+
+enum ExecutionMode {
+    Live,
+    Simulated,
 }
 
 fn build_strategy_engine_inner(
@@ -601,17 +622,19 @@ fn build_strategy_engine_inner(
     prod_strategy_id: u64,
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
-    feeds_show_own_orders: bool,
+    execution: ExecutionMode,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
     config.validate_with_registry(&signal_registry.validation_registry())?;
-    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?
-        .with_feeds_show_own_orders(feeds_show_own_orders);
+    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?;
+    if matches!(execution, ExecutionMode::Simulated) {
+        options = options.with_simulated_execution();
+    }
     options.starting_positions = starting_positions;
     for (instrument, rules) in order_rules {
         options = options.with_order_rules(instrument, rules);
     }
     let mut engine = StrategyEngine::from_config(
-        &markout_mark::with_markout_mark_signals(&config.strategy)?,
+        &config.strategy,
         &options,
         signal_registry,
     )?;

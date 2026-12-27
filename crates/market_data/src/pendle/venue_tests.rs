@@ -86,7 +86,7 @@ fn sample_state() -> PendlePoolState {
     }
 }
 
-fn sample_definition(kind: PendleTokenKind) -> MarketDefinition {
+pub(super) fn sample_definition(kind: PendleTokenKind) -> MarketDefinition {
     let prefix = kind.prefix();
     MarketDefinition {
         schema_version: DEFINITION_SCHEMA_VERSION,
@@ -420,6 +420,48 @@ fn paired_pt_yt_venue_matches_archive_replay_and_attributes_trades_exclusively()
             .apply_block(&mut state, &at, &malformed, &HeldMarkets::default())
             .is_err()
     );
+}
+
+/// The first index call from maturity on settles YT interest, moved or not.
+#[test]
+fn unchanged_index_calls_are_archived_from_maturity_on() {
+    let definition = sample_definition(PendleTokenKind::Yt);
+    let market = PendleMarket::from_definition(&definition).unwrap();
+    let rpc = EvmRpcClient::new("http://127.0.0.1:1".to_owned(), None, 1).unwrap();
+    let definitions = vec![serde_json::to_string(&definition).unwrap()];
+    let mut venue = PendleVenue::new(
+        MONAD_CHAIN_ID,
+        vec![market.clone()],
+        definitions,
+        rpc,
+        false,
+    );
+    let index_log = |index: u128, log_idx| {
+        let topics = vec![
+            yt_new_interest_index_topic().to_owned(),
+            format!("0x{}", hex::encode(uint_word(index))),
+        ];
+        make_log(YT, topics, "0x".to_owned(), 0, log_idx)
+    };
+    let py_index = sample_state().py_index;
+    let logs = [
+        index_log(py_index, 0),
+        index_log(py_index, 1),
+        index_log(py_index + 5, 2),
+    ];
+    for (timestamp_s, expected) in [(EXPIRY - 1, 1), (EXPIRY, 2), (EXPIRY + 551, 2)] {
+        let book = PendlePoolBook::new(market.book_market(), sample_state(), timestamp_s * 1_000_000_000);
+        let mut state = PendleStates::new(vec![book]);
+        let at = BlockRef {
+            number: 1,
+            timestamp_ns: (timestamp_s * 1_000_000_000) as i64,
+            hash: "0x0".to_owned(),
+        };
+        let applied = venue
+            .apply_block(&mut state, &at, &logs, &HeldMarkets::default())
+            .unwrap();
+        assert_eq!(applied.rows.len(), expected, "{timestamp_s}");
+    }
 }
 
 #[tokio::test]
@@ -813,6 +855,7 @@ fn replay_refuses_events_without_snapshot_and_applies_fee_jump_on_continue() {
         net_sy_to_reserve: 800_000_000_000_000,
         last_ln_implied_rate: Some(initial.last_ln_implied_rate),
         is_yt_trade: false,
+        yt_amount: None,
     };
     let ev_val = apache_avro::to_value(to_stored_event(&swap_ev, &swap_ctx).unwrap()).unwrap();
     publish_window(
@@ -1091,4 +1134,242 @@ async fn pruned_historical_read_does_not_delay_other_fee_repairs() {
     assert!(outcome.state_changed);
     assert_eq!(state.books()[0].pool(), &updated);
     assert_eq!(state.books()[1].pool(), &initial);
+}
+
+#[test]
+fn replay_starting_before_first_snapshot_does_not_double_apply_same_block_event() {
+    let pt_def = sample_definition(PendleTokenKind::Pt);
+    let pt_mkt = PendleMarket::from_definition(&pt_def).unwrap();
+    let pt_meta = vec![("market_definition", serde_json::to_string(&pt_def).unwrap())];
+    let tmp = TempDir::new("pendle_replay_before_first_snap");
+    let codec = Codec::Null;
+
+    let t_start_ns = BLOCK_TS_S as i64 * 1_000_000_000;
+    let t_snap_ns = (BLOCK_TS_S + 60) as i64 * 1_000_000_000;
+    let t_end_ns = (BLOCK_TS_S + 180) as i64 * 1_000_000_000;
+
+    // Pool state AFTER a large Burn in block 100 (already reflected in the block-100 snapshot).
+    // Double-applying that Burn would push total_pt and total_sy negative.
+    let mut after_burn = sample_state();
+    after_burn.total_pt = 1_000_000_000_000_000_000_000; // 1,000 PT remaining
+    after_burn.total_sy = 900_000_000_000_000_000_000;
+    after_burn.total_lp = 950_000_000_000_000_000_000;
+
+    let snap_val = apache_avro::to_value(
+        to_stored_snapshot(&after_burn, t_snap_ns, 100, &format!("0x{:064x}", 100)).unwrap(),
+    )
+    .unwrap();
+    publish_window(
+        &WindowFile {
+            market_dir: snapshot_root(tmp.path(), &pt_mkt),
+            start_ns: t_snap_ns,
+            end_ns: t_end_ns,
+            schema: &SNAPSHOT,
+            rows: &[snap_val],
+            metadata: &pt_meta,
+        },
+        codec,
+        None,
+    )
+    .unwrap();
+
+    // Same-block Burn (block 100, already baked into snapshot) + later Swap (block 101).
+    let burn_ev = PendleEvent::Burn {
+        receiver_sy: MONAD_ROUTER.to_owned(),
+        receiver_pt: MONAD_ROUTER.to_owned(),
+        net_lp_burned: 5_000_000_000_000_000_000_000,
+        net_sy_out: 4_500_000_000_000_000_000_000,
+        net_pt_out: 5_000_000_000_000_000_000_000,
+        last_ln_implied_rate: Some(after_burn.last_ln_implied_rate),
+    };
+    let burn_ctx = EventContext {
+        timestamp_ns: (t_snap_ns + 1_000_000_000) as u64,
+        block_number: 100,
+        transaction_index: 0,
+        log_index: 5,
+        transaction_hash: format!("0x{:064x}", 100),
+    };
+    let swap_ev = PendleEvent::Swap {
+        caller: MONAD_ROUTER.to_owned(),
+        receiver: MONAD_ROUTER.to_owned(),
+        net_pt_out: 10_000_000_000_000_000_000,
+        net_sy_out: -7_900_000_000_000_000_000,
+        net_sy_fee: 10_000_000_000_000_000,
+        net_sy_to_reserve: 8_000_000_000_000_000,
+        last_ln_implied_rate: Some(after_burn.last_ln_implied_rate - 100_000_000_000),
+        is_yt_trade: false,
+        yt_amount: None,
+    };
+    let swap_ctx = EventContext {
+        timestamp_ns: (t_snap_ns + 10_000_000_000) as u64,
+        block_number: 101,
+        transaction_index: 0,
+        log_index: 2,
+        transaction_hash: format!("0x{:064x}", 101),
+    };
+    let rows = vec![
+        apache_avro::to_value(to_stored_event(&burn_ev, &burn_ctx).unwrap()).unwrap(),
+        apache_avro::to_value(to_stored_event(&swap_ev, &swap_ctx).unwrap()).unwrap(),
+    ];
+    publish_window(
+        &WindowFile {
+            market_dir: incremental_root(tmp.path(), &pt_mkt),
+            start_ns: t_start_ns,
+            end_ns: t_end_ns,
+            schema: &INCREMENTAL,
+            rows: &rows,
+            metadata: &pt_meta,
+        },
+        codec,
+        None,
+    )
+    .unwrap();
+
+    // Start replay 60 seconds BEFORE the first snapshot (as with default warmup lookback).
+    let pt_inst = InstrumentId::from(pt_def.instrument.as_str());
+    let packets = PendleHistoricalSource
+        .load_packets(
+            tmp.path(),
+            &pt_inst,
+            t_start_ns as u64,
+            t_end_ns as u64,
+            false,
+            None,
+            #[cfg(feature = "profiling")]
+            None,
+        )
+        .expect("late seed via refresh_on_continue must not double-apply same-block Burn");
+
+    assert!(
+        packets
+            .iter()
+            .flat_map(|p| p.updates())
+            .any(|u| u.as_book_snapshot().is_some()),
+        "replay must emit the seeded snapshot at t_snap_ns"
+    );
+    assert_eq!(
+        packets
+            .iter()
+            .flat_map(|p| p.updates())
+            .filter(|u| u.as_trade_update().is_some())
+            .count(),
+        1,
+        "only the post-snapshot block-101 Swap should be applied"
+    );
+}
+
+#[tokio::test]
+async fn resolve_entries_accepts_multiple_official_factories_on_ethereum_and_enforces_override() {
+    use monte_venues::evm::chains::ETHEREUM_CHAIN_ID;
+    use monte_venues::pendle::{ETHEREUM_MARKET_FACTORIES, ETHEREUM_MARKET_FACTORY, ROUTER_V4};
+
+    let initial = sample_state();
+    let v1_factory = ETHEREUM_MARKET_FACTORIES[ETHEREUM_MARKET_FACTORIES.len() - 1];
+    let market_v6 = MARKET;
+    let market_v1 = "0x34280882267ffa6383b363e278b027be083bbe3b";
+
+    let mut chain = FakeChain::new(100, BLOCK_TS_S, 110);
+    populate_fake_chain(&mut chain, &initial);
+
+    let router_b = parse_address(ROUTER_V4).unwrap();
+    let sy_b = parse_address(SY).unwrap();
+    let pt_b = parse_address(PT).unwrap();
+    let yt_b = parse_address(YT).unwrap();
+    let usde_b = parse_address(USDE).unwrap();
+
+    // Register market_v6 under Ethereum's V6 factory and market_v1 under Ethereum's V1 factory.
+    for (mkt, factory) in [(market_v6, ETHEREUM_MARKET_FACTORY), (market_v1, v1_factory)] {
+        let mkt_b = parse_address(mkt).unwrap();
+        chain.view(
+            factory,
+            "isValidMarket(address)",
+            &[address_word(&mkt_b)],
+            words(&[1]),
+        );
+        chain.view(mkt, "factory()", &[], hex_addr(factory));
+        chain.view(
+            mkt,
+            "readTokens()",
+            &[],
+            hex_words(&[
+                address_word(&sy_b),
+                address_word(&pt_b),
+                address_word(&yt_b),
+            ]),
+        );
+        chain.view(mkt, "expiry()", &[], words(&[u128::from(initial.expiry)]));
+        chain.view(
+            mkt,
+            "readState(address)",
+            &[address_word(&router_b)],
+            read_state_hex(&initial),
+        );
+        chain.view(mkt, "VERSION()", &[], words(&[7]));
+    }
+    chain.view(
+        SY,
+        "assetInfo()",
+        &[],
+        hex_words(&[uint_word(0), address_word(&usde_b), uint_word(18)]),
+    );
+
+    let rpc = EvmRpcClient::new(chain.serve(), None, 5).unwrap();
+    let defs = resolve_entries(
+        &rpc,
+        ResolveAt::Latest,
+        ETHEREUM_CHAIN_ID,
+        vec![
+            RecordedMarket {
+                chain_id: ETHEREUM_CHAIN_ID,
+                market_address: market_v6.to_owned(),
+                kind: RecordedKind::Pt,
+                factory_address: None,
+                router_address: None,
+                expected_instrument: Some("PENDLE.1.PT_SUSDE_28JAN2027_9BF15C".to_owned()),
+                expected_pt_instrument: None,
+                expected_yt_instrument: None,
+            },
+            RecordedMarket {
+                chain_id: ETHEREUM_CHAIN_ID,
+                market_address: market_v1.to_owned(),
+                kind: RecordedKind::Pt,
+                factory_address: None,
+                router_address: None,
+                expected_instrument: Some("PENDLE.1.PT_SUSDE_28JAN2027_342808".to_owned()),
+                expected_pt_instrument: None,
+                expected_yt_instrument: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(defs.len(), 2);
+    assert_eq!(defs[0].factory_address, ETHEREUM_MARKET_FACTORY);
+    assert_eq!(defs[1].factory_address, v1_factory);
+    assert_eq!(defs[0].router_address, ROUTER_V4);
+    assert_eq!(defs[1].router_address, ROUTER_V4);
+
+    // An explicit `factory_address` override pins to that single factory only.
+    let err = resolve_entries(
+        &rpc,
+        ResolveAt::Latest,
+        ETHEREUM_CHAIN_ID,
+        vec![RecordedMarket {
+            chain_id: ETHEREUM_CHAIN_ID,
+            market_address: market_v1.to_owned(),
+            kind: RecordedKind::Pt,
+            factory_address: Some(ETHEREUM_MARKET_FACTORY.to_owned()),
+            router_address: None,
+            expected_instrument: None,
+            expected_pt_instrument: None,
+            expected_yt_instrument: None,
+        }],
+    )
+    .await
+    .expect_err("explicit factory_address override must reject a market from another factory");
+    assert!(
+        format!("{err:#}").contains("not an allowed factory"),
+        "{err:#}"
+    );
 }

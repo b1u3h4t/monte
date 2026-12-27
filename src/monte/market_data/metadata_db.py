@@ -32,6 +32,7 @@ from monte.market_data.catalog import (
     PartitionKey,
     Segment,
     classify_partition,
+    external_catalog_channel,
     segment_from_path,
     write_manifest,
 )
@@ -335,6 +336,7 @@ COMMIT;
 
 
 def build_upsert_update_assignments(table: str) -> str:
+    same_content = f"{table}.sha256 = EXCLUDED.sha256 AND {table}.byte_size = EXCLUDED.byte_size"
     assignments: list[str] = []
     for column in SEGMENT_COLUMNS:
         if column == "object_key":
@@ -342,16 +344,23 @@ def build_upsert_update_assignments(table: str) -> str:
         if column == "status":
             assignments.append(
                 f"""status = CASE
-            WHEN {table}.status IN ('uploaded', 'verified')
+            WHEN {same_content}
+             AND {table}.status IN ('uploaded', 'verified')
              AND EXCLUDED.status IN ('closed_local', 'upload_pending')
             THEN {table}.status
             ELSE EXCLUDED.status
         END"""
             )
         elif column in {"uploaded_at", "verified_at"}:
-            assignments.append(f"{column} = COALESCE(EXCLUDED.{column}, {table}.{column})")
+            assignments.append(
+                f"{column} = CASE WHEN {same_content} "
+                f"THEN COALESCE(EXCLUDED.{column}, {table}.{column}) ELSE EXCLUDED.{column} END"
+            )
         elif column == "closed_at":
-            assignments.append(f"{column} = COALESCE({table}.{column}, EXCLUDED.{column})")
+            assignments.append(
+                f"{column} = CASE WHEN {same_content} "
+                f"THEN COALESCE({table}.{column}, EXCLUDED.{column}) ELSE EXCLUDED.{column} END"
+            )
         else:
             assignments.append(f"{column} = EXCLUDED.{column}")
     return ",\n        ".join(assignments)
@@ -471,6 +480,9 @@ def write_spool_segments_csv(
             if not path.is_absolute():
                 path = market_data_root / path
             try:
+                # A missing file has no header to name its market, so look for
+                # the file before resolving the market.
+                path.stat()
                 segment = segment_from_path(
                     market_data_root,
                     path,
@@ -809,16 +821,13 @@ def write_manifests_from_segments_csv(
     with Path(csv_path).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
-            key = _partition_key_from_row(row)
+            path = _relative_path_from_row(row, market_data_root=market_data_root, colo=colo)
+            key = _partition_key_from_row(row, path)
             manifests.setdefault(key, []).append(
                 Segment(
                     partition=key,
                     source_stream=row["stream"],
-                    path=_relative_path_from_row(
-                        row,
-                        market_data_root=market_data_root,
-                        colo=colo,
-                    ),
+                    path=path,
                     start_ns=int(row["segment_start_ns"]),
                     end_ns=int(row["segment_end_ns"]),
                     closed=True,
@@ -848,17 +857,22 @@ def index_name(table_name: str, suffix: str) -> str:
     return quote_table_name(f"{base}_{suffix}_idx")
 
 
-def _partition_key_from_row(row: dict[str, str]) -> PartitionKey:
+def _partition_key_from_row(row: dict[str, str], path: str) -> PartitionKey:
     exchange = row["exchange"].upper()
     instrument_id = row["instrument_id"]
     prefix = f"{exchange}."
     instrument = instrument_id.removeprefix(prefix)
     if instrument == instrument_id:
         instrument = row["venue_symbol"]
+    match path.split("/"):
+        case ["external", exchange_dir, _, external_channel, *_]:
+            channel = external_catalog_channel(exchange_dir, external_channel)
+        case _:
+            channel = DEFAULT_CHANNEL
     return PartitionKey(
         exchange=exchange,
         instrument=instrument,
-        channel=DEFAULT_CHANNEL,
+        channel=channel,
         date=row["date"],
     )
 

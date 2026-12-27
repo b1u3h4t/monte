@@ -11,11 +11,16 @@ mod based;
 mod component_config;
 mod feed_overrides;
 mod iteration_validation;
+pub mod phoenix;
 mod price_collar;
 mod signal_runner;
 mod trading_hours;
 mod validation;
 mod venues;
+
+pub use phoenix::{
+    DEFAULT_PHOENIX_COMPUTE_UNIT_LIMIT, PhoenixCommitmentConfig, PhoenixVenueConfig,
+};
 
 pub use aftermath_perps::{
     AftermathBuilderCodeConfig, AftermathCapabilityRole, AftermathFeedMode, AftermathIocOrderType,
@@ -37,7 +42,7 @@ pub use feed_overrides::{FeedRuntimeOverride, FeedSeedingMode};
 pub use signal_runner::{
     DEFAULT_SIGNAL_NATS_PREFIX, DEFAULT_STALE_FEED_AGE_SECONDS, MAX_STALE_FEED_AGE_SECONDS,
     SignalOutputConfig, SignalRunnerConfig, SignalRunnerFeedOverride, SignalSinkConfig,
-    is_valid_subject_token,
+    is_valid_channel_name, is_valid_concrete_subject, is_valid_subject_token,
 };
 pub use trading_hours::{TradingHours, TradingHoursError, TradingHoursStatus};
 pub use venues::*;
@@ -48,7 +53,7 @@ use validation::{
     finish_validation, validate_actors, validate_feed_settings, validate_feeds,
     validate_global_position_projectors, validate_lookaheads, validate_max_feed_silence,
     validate_optional_non_negative_number, validate_output_format, validate_output_signals,
-    validate_pnl_mark_signal, validate_pnl_monitor_params, validate_post_trade, validate_samplers,
+    validate_pnl_monitor_params, validate_post_trade, validate_price_signal, validate_samplers,
     validate_signals, validate_strategy_id, validate_strategy_venue_compatibility, validate_venues,
 };
 
@@ -225,8 +230,51 @@ pub const DEFAULT_PRIVATE_KEY_ENV: &str = "STRATEGY_PRIVATE_KEY";
 mod key_use;
 pub use key_use::KeyUse;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum VenueConfig {
+// Keep the accepted type names and the configs they select in one list.
+macro_rules! venue_configs {
+    ($($(#[$attr:meta])* $name:ident($config:ty),)*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum VenueConfig {
+            $($(#[$attr])* $name($config),)*
+        }
+
+        #[derive(Clone, Copy)]
+        enum VenueType {
+            $($name,)*
+        }
+
+        impl VenueType {
+            fn parse(name: &str) -> Result<Self, String> {
+                match name {
+                    $(stringify!($name) => Ok(Self::$name),)*
+                    _ => Err(format!("unknown venue type {name}")),
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Self::$name => stringify!($name),)*
+                }
+            }
+
+            fn parse_config(self, body: Value) -> serde_json::Result<VenueConfig> {
+                match self {
+                    $(Self::$name => serde_json::from_value(body).map(VenueConfig::$name),)*
+                }
+            }
+        }
+
+        impl VenueConfig {
+            pub fn venue_type(&self) -> &'static str {
+                match self {
+                    $(Self::$name(_) => VenueType::$name.name(),)*
+                }
+            }
+        }
+    };
+}
+
+venue_configs! {
     AftermathPerps(AftermathPerpsVenueConfig),
     /// An ATLAS perp, traded with an instruction key bound to the account.
     Atlas(AtlasVenueConfig),
@@ -243,6 +291,8 @@ pub enum VenueConfig {
     Kraken(KrakenVenueConfig),
     Lighter(LighterVenueConfig),
     Okx(OkxVenueConfig),
+    /// A Phoenix Eternal perp on Solana, traded with a Solana wallet.
+    Phoenix(PhoenixVenueConfig),
     Coinbase(CoinbaseVenueConfig),
     Based(BasedVenueConfig),
     Binance(BinanceVenueConfig),
@@ -272,35 +322,9 @@ impl<'de> Deserialize<'de> for VenueConfig {
         let venue_type = venue_type
             .as_str()
             .ok_or_else(|| de::Error::custom("venue.type: must be a string"))?;
+        let venue_type = VenueType::parse(venue_type).map_err(de::Error::custom)?;
         reject_fee_fields(venue_type, object).map_err(de::Error::custom)?;
-        let body = Value::Object(object.clone());
-        match venue_type {
-            "AftermathPerps" => serde_json::from_value(body).map(Self::AftermathPerps),
-            "Atlas" => serde_json::from_value(body).map(Self::Atlas),
-            "Based" => serde_json::from_value(body).map(Self::Based),
-            "Kuru2" => serde_json::from_value(body).map(Self::Kuru2),
-            "Crystal" => serde_json::from_value(body).map(Self::Crystal),
-            "EdgeX" => serde_json::from_value(body).map(Self::EdgeX),
-            "Extended" => serde_json::from_value(body).map(Self::Extended),
-            "HelloTrade" => serde_json::from_value(body).map(Self::HelloTrade),
-            "Hyperliquid" => serde_json::from_value(body).map(Self::Hyperliquid),
-            "Kalshi" => serde_json::from_value(body).map(Self::Kalshi),
-            "Kraken" => serde_json::from_value(body).map(Self::Kraken),
-            "Lighter" => serde_json::from_value(body).map(Self::Lighter),
-            "Okx" => serde_json::from_value(body).map(Self::Okx),
-            "Coinbase" => serde_json::from_value(body).map(Self::Coinbase),
-            "Binance" => serde_json::from_value(body).map(Self::Binance),
-            "Bitget" => serde_json::from_value(body).map(Self::Bitget),
-            "Bybit" => serde_json::from_value(body).map(Self::Bybit),
-            "Ondo" => serde_json::from_value(body).map(Self::Ondo),
-            "Qfex" => serde_json::from_value(body).map(Self::Qfex),
-            "Travix" => serde_json::from_value(body).map(Self::Travix),
-            "Polymarket" => serde_json::from_value(body).map(Self::Polymarket),
-            "Univ3" => serde_json::from_value(body).map(Self::Univ3),
-            "Univ4" => serde_json::from_value(body).map(Self::Univ4),
-            other => return Err(de::Error::custom(format!("unknown venue type {other}"))),
-        }
-        .map_err(de::Error::custom)
+        venue_type.parse_config(value).map_err(de::Error::custom)
     }
 }
 
@@ -310,7 +334,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
 /// nothing, and whoever set it would think it did. HelloTrade's fees were
 /// once fractions of notional and are now bps, so an old name is refused
 /// rather than read 10,000 times too small.
-fn reject_fee_fields(venue_type: &str, venue: &Map<String, Value>) -> Result<(), String> {
+fn reject_fee_fields(venue_type: VenueType, venue: &Map<String, Value>) -> Result<(), String> {
     let set = [
         "maker_fee_bps",
         "taker_fee_bps",
@@ -325,10 +349,11 @@ fn reject_fee_fields(venue_type: &str, venue: &Map<String, Value>) -> Result<(),
     // A venue type is its venue ID in another case: `Kuru2` trades `KURU2`
     // (except `AftermathPerps`, whose venue ID is `AFPERPS`).
     let venue_id = match venue_type {
-        "AftermathPerps" => "AFPERPS",
-        other => other,
+        VenueType::AftermathPerps => "AFPERPS".to_owned(),
+        other => other.name().to_ascii_uppercase(),
     };
-    if venue_capabilities(&venue_id.to_ascii_uppercase()).fills_report_fees {
+    if venue_capabilities(&venue_id).fills_report_fees {
+        let venue_type = venue_type.name();
         return Err(format!(
             "venue.{field}: {venue_type} fills report their own fee, so it is not configurable"
         ));
@@ -342,34 +367,6 @@ fn reject_fee_fields(venue_type: &str, venue: &Map<String, Value>) -> Result<(),
 }
 
 impl VenueConfig {
-    pub fn venue_type(&self) -> &'static str {
-        match self {
-            Self::AftermathPerps(_) => "AftermathPerps",
-            Self::Atlas(_) => "Atlas",
-            Self::Kuru2(_) => "Kuru2",
-            Self::Crystal(_) => "Crystal",
-            Self::EdgeX(_) => "EdgeX",
-            Self::Extended(_) => "Extended",
-            Self::HelloTrade(_) => "HelloTrade",
-            Self::Hyperliquid(_) => "Hyperliquid",
-            Self::Kraken(_) => "Kraken",
-            Self::Lighter(_) => "Lighter",
-            Self::Okx(_) => "Okx",
-            Self::Coinbase(_) => "Coinbase",
-            Self::Based(_) => "Based",
-            Self::Binance(_) => "Binance",
-            Self::Bitget(_) => "Bitget",
-            Self::Bybit(_) => "Bybit",
-            Self::Ondo(_) => "Ondo",
-            Self::Qfex(_) => "Qfex",
-            Self::Kalshi(_) => "Kalshi",
-            Self::Travix(_) => "Travix",
-            Self::Polymarket(_) => "Polymarket",
-            Self::Univ3(_) => "Univ3",
-            Self::Univ4(_) => "Univ4",
-        }
-    }
-
     pub fn instrument(&self) -> Option<&InstrumentId> {
         match self {
             Self::AftermathPerps(config) => config.instrument.as_ref(),
@@ -383,6 +380,7 @@ impl VenueConfig {
             Self::Kraken(config) => config.instrument.as_ref(),
             Self::Lighter(config) => config.instrument.as_ref(),
             Self::Okx(config) => config.instrument.as_ref(),
+            Self::Phoenix(config) => config.instrument.as_ref(),
             Self::Coinbase(config) => config.instrument.as_ref(),
             Self::Based(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
@@ -430,6 +428,7 @@ impl VenueConfig {
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
             | Self::Ondo(_)
+            | Self::Phoenix(_)
             | Self::Qfex(_)
             | Self::Travix(_) => None,
         }
@@ -469,6 +468,7 @@ impl VenueConfig {
                 _ => KeyUse::RelayIntents,
             },
             Self::Crystal(_) | Self::Univ3(_) | Self::Univ4(_) => KeyUse::AccountNonce,
+            Self::Phoenix(_) => KeyUse::SolanaBlockhash,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
             | Self::EdgeX(_)
@@ -507,6 +507,7 @@ impl VenueConfig {
                 .primary_key()
                 .map(|k| k.private_key_env.as_str())
                 .or(config.private_key_env.as_deref()),
+            Self::Phoenix(config) => config.private_key_env.as_deref(),
             Self::Okx(_)
             | Self::Based(_)
             | Self::Binance(_)
@@ -536,6 +537,7 @@ impl VenueConfig {
             Self::Kraken(config) => config.tick_size,
             Self::Lighter(config) => config.tick_size,
             Self::Okx(config) => config.tick_size,
+            Self::Phoenix(config) => config.tick_size,
             Self::Coinbase(config) => config.tick_size,
             Self::Based(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
@@ -711,11 +713,13 @@ pub struct StrategyConfig {
     pub max_short_position: Option<f64>,
     /// Optional per-instrument price collar in basis points. When set for an
     /// instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose
-    /// price deviates further than this from the instrument's own book
-    /// (excluding own resting orders) are blocked (`ModifyLimit` becomes a
-    /// `Cancel`).
+    /// price deviates further than this from the order reference price
+    /// are blocked (`ModifyLimit` becomes a `Cancel`).
     #[serde(default)]
     pub max_order_price_deviation_bps: BTreeMap<InstrumentId, f64>,
+    /// A Signal for both order checks. Unspecified instruments use their book.
+    #[serde(default, deserialize_with = "price_collar::deserialize_order_reference_price")]
+    pub order_reference_price: Option<PriceSignalConfig>,
     #[serde(default)]
     pub feed_settings: BTreeMap<InstrumentId, FeedSettings>,
     /// Written `pnl_valuation` before the glossary rename; strategy files on
@@ -735,7 +739,10 @@ fn deserialize_strategy<'de, D>(deserializer: D) -> Result<StrategyConfig, D::Er
 where
     D: Deserializer<'de>,
 {
-    actor_config::from_value_at("strategy", Value::deserialize(deserializer)?)
+    // A Value would collapse duplicate instrument keys before the order
+    // reference validator could check that their Signal IDs agree.
+    StrategyConfig::deserialize(deserializer)
+        .map_err(|error| de::Error::custom(format!("strategy: {error}")))
 }
 
 fn deserialize_pnl_monitor_params<'de, D>(deserializer: D) -> Result<PnlMonitorParams, D::Error>
@@ -812,12 +819,14 @@ fn requires_book_by_default() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum PnlMarkSignalConfig {
+pub enum PriceSignalConfig {
     Single(SignalId),
     ByInstrument(BTreeMap<InstrumentId, SignalId>),
 }
 
-impl PnlMarkSignalConfig {
+pub use PriceSignalConfig as PnlMarkSignalConfig;
+
+impl PriceSignalConfig {
     pub fn single(signal_id: impl Into<SignalId>) -> Self {
         Self::Single(signal_id.into())
     }
@@ -833,21 +842,21 @@ impl PnlMarkSignalConfig {
     }
 }
 
-impl<'de> Deserialize<'de> for PnlMarkSignalConfig {
+impl<'de> Deserialize<'de> for PriceSignalConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         #[derive(Deserialize)]
         #[serde(untagged)]
-        enum RawPnlMarkSignalConfig {
+        enum RawPriceSignalConfig {
             Single(SignalId),
             ByInstrument(BTreeMap<InstrumentId, SignalId>),
         }
 
-        match RawPnlMarkSignalConfig::deserialize(deserializer)? {
-            RawPnlMarkSignalConfig::Single(signal_id) => Ok(Self::Single(signal_id)),
-            RawPnlMarkSignalConfig::ByInstrument(signals) => Ok(Self::ByInstrument(signals)),
+        match RawPriceSignalConfig::deserialize(deserializer)? {
+            RawPriceSignalConfig::Single(signal_id) => Ok(Self::Single(signal_id)),
+            RawPriceSignalConfig::ByInstrument(signals) => Ok(Self::ByInstrument(signals)),
         }
     }
 }
@@ -911,7 +920,13 @@ impl StrategyConfig {
             &self.feeds,
             &mut errors,
         );
-        validate_pnl_mark_signal(
+        validate_price_signal(
+            self.order_reference_price.as_ref(),
+            self,
+            "order_reference_price",
+            &mut errors,
+        );
+        validate_price_signal(
             self.pnl_mark_signal.as_ref(),
             self,
             "pnl_mark_signal",

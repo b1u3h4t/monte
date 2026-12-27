@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,7 @@ from monte._cargo import (
     prebuilt_binary_override,
 )
 from monte.market_data.venue_names import canonicalize_payload
+from .latency_model import LatencyModel
 from .strategies import Strategy
 
 JsonObject = dict[str, Any]
@@ -22,76 +24,61 @@ JsonObject = dict[str, Any]
 @dataclass(frozen=True)
 class SimulatorConfig:
     instrument: str
-    # Preserve the original submit and cancel positional arguments.
-    submit_latency_to_md_ms: int | None = None
-    cancel_latency_to_md_ms: int | None = None
-    # Reject old positional modify delays instead of shifting them into fill delta.
+    # How long requests and responses take, and so which clock the simulator
+    # matches on.
+    latency_model: LatencyModel
     _: KW_ONLY
-    fill_delta_vs_md_ms: int = 0
-    # On a level venue, the share of a level's cancel that was ahead of an
-    # order is (ahead / level) ** exponent; None keeps the simulator's 2.
+    # Level venue queue cancellation allocation model: "power" (default) or
+    # "risk_averse". None keeps the simulator default ("power").
+    level_queue_model: Literal["power", "risk_averse"] | None = None
+    # On a level venue, the exponent k used by "power" ((ahead / level) ** k);
+    # None keeps the simulator default (2).
     level_cancel_ahead_exponent: float | None = None
-    # "receive" matches on the recorder's receive time, as the strategy runs.
-    # "venue" matches on the venue's own time on each update: request
-    # latencies then run to the venue stamping the request, and each response
-    # reaches the strategy response_latency_ms after the venue stamped it.
-    # Requires venue timestamps in replay. See "Venue Time" in
-    # docs/concepts/execution-and-simulator-semantics.md.
-    clock: str = "receive"
-    response_latency_ms: int = 0
-    # Lighter only: "premium" (default), "standard", or "plus". Sets the fee tier and,
-    # for shared submit latency, the speed bumps.
+    # Lighter only: "premium" (default), "standard", or "plus". Sets the fee tier.
     account_type: Literal["premium", "standard", "plus"] | None = None
 
     order_entry_mode: Literal["single_key", "split_maker_taker"] | None = None
 
-    # Use the shared base or both explicit totals, never a mix.
-    submit_latency_ms: int | None = None
-    # Explicit class delays already include speed bumps.
-    alo_submit_latency_ms: int | None = None
-    non_alo_submit_latency_ms: int | None = None
-    cancel_latency_ms: int | None = None
-
     def __post_init__(self) -> None:
-        for action in ("submit", "cancel"):
+        if not isinstance(self.latency_model, LatencyModel):
+            raise TypeError(
+                f"{self.instrument}: latency_model must be a ConstantReceive or ConstantVenue, "
+                f"not {self.latency_model!r}"
+            )
+        if self.level_queue_model is not None and self.level_queue_model not in (
+            "power",
+            "risk_averse",
+        ):
+            raise ValueError(
+                f"{self.instrument}: unknown level_queue_model {self.level_queue_model!r}; "
+                "expected 'power' or 'risk_averse'"
+            )
+        if self.level_cancel_ahead_exponent is not None:
             if (
-                getattr(self, f"{action}_latency_ms") is not None
-                and getattr(self, f"{action}_latency_to_md_ms") is not None
+                isinstance(self.level_cancel_ahead_exponent, bool)
+                or not isinstance(self.level_cancel_ahead_exponent, (int, float))
+                or not math.isfinite(self.level_cancel_ahead_exponent)
+                or self.level_cancel_ahead_exponent <= 0
             ):
-                raise ValueError(f"{self.instrument}: duplicate {action} latency")
-        if self.cancel_latency_ms is None and self.cancel_latency_to_md_ms is None:
-            raise ValueError(
-                f"{self.instrument}: cancel_latency_ms (formerly cancel_latency_to_md_ms) is required"
-            )
-        shared = self.submit_latency_ms is not None or self.submit_latency_to_md_ms is not None
-        alo = self.alo_submit_latency_ms is not None
-        non_alo = self.non_alo_submit_latency_ms is not None
-        if (shared, alo, non_alo) not in ((True, False, False), (False, True, True)):
-            raise ValueError(
-                f"{self.instrument}: set either submit_latency_ms alone "
-                "(formerly submit_latency_to_md_ms) or both alo_submit_latency_ms and "
-                "non_alo_submit_latency_ms, without mixing the two forms"
-            )
+                raise ValueError(
+                    f"{self.instrument}: level_cancel_ahead_exponent must be positive and finite; "
+                    f"got {self.level_cancel_ahead_exponent!r}"
+                )
+            if self.level_queue_model == "risk_averse":
+                raise ValueError(
+                    f"{self.instrument}: level_cancel_ahead_exponent cannot be set when "
+                    "level_queue_model is 'risk_averse'"
+                )
 
     def to_dict(self) -> JsonObject:
         payload: JsonObject = {
             "instrument": self.instrument,
-            "fill_delta_vs_md_ms": self.fill_delta_vs_md_ms,
+            "latency_model": self.latency_model.to_dict(),
         }
-        for name in (
-            "submit_latency_to_md_ms", "cancel_latency_to_md_ms",
-            "submit_latency_ms", "alo_submit_latency_ms", "non_alo_submit_latency_ms",
-            "cancel_latency_ms",
-        ):
-            value = getattr(self, name)
-            if value is not None:
-                payload[name] = value
+        if self.level_queue_model is not None:
+            payload["level_queue_model"] = self.level_queue_model
         if self.level_cancel_ahead_exponent is not None:
             payload["level_cancel_ahead_exponent"] = self.level_cancel_ahead_exponent
-        if self.clock != "receive":
-            payload["clock"] = self.clock
-        if self.response_latency_ms:
-            payload["response_latency_ms"] = self.response_latency_ms
         if self.order_entry_mode is not None:
             payload["order_entry_mode"] = self.order_entry_mode
         if self.account_type is not None:
@@ -269,6 +256,16 @@ class SimulationCase:
         return payload
 
 
+def _with_absolute_output(run: Any) -> Any:
+    """``run``, a case or a simulation, with absolute output paths. The binary
+    runs in the repository, where a relative path can name an earlier run's files."""
+    return replace(
+        run,
+        output=replace(run.output, directory=run.output.directory.absolute()),
+        strategy_json=run.strategy_json and run.strategy_json.absolute(),
+    )
+
+
 @dataclass(frozen=True)
 class SimulationBatchResult:
     summary: JsonObject
@@ -305,6 +302,13 @@ class StrategySimulationBatch:
     #: Simulation-only: a live run starts from the account.
     starting_positions: Mapping[str, int | float] = field(default_factory=dict)
     config_json: Path | None = None
+    include_funding: bool = False
+    funding_root: Path | None = None
+    #: Settle Pendle YT interest and PT/YT maturities, keeping
+    #: ``yield_fee_rate`` of the interest for Pendle (default 0.05).
+    include_yield: bool = False
+    yield_fee_rate: float | None = None
+    include_markouts: bool = False
 
     def to_dict(self) -> JsonObject:
         payload: JsonObject = {
@@ -320,6 +324,16 @@ class StrategySimulationBatch:
             "default_tick_size": self.default_tick_size,
             "tick_sizes": dict(self.tick_sizes),
         }
+        if self.include_funding:
+            payload["include_funding"] = True
+            if self.funding_root is not None:
+                payload["funding_root"] = str(self.funding_root)
+        if self.include_yield:
+            payload["include_yield"] = True
+            if self.yield_fee_rate is not None:
+                payload["yield_fee_rate"] = self.yield_fee_rate
+        if self.include_markouts:
+            payload["include_markouts"] = True
         _add_simulator_payload(payload, self.simulator)
         if self.init_ns is not None:
             payload["init_ns"] = self.init_ns
@@ -357,16 +371,21 @@ class StrategySimulationBatch:
     ) -> SimulationBatchResult:
         if not self.cases:
             raise ValueError("simulation batch requires at least one case")
-        for case in self.cases:
+        batch = replace(
+            self,
+            cases=[_with_absolute_output(case) for case in self.cases],
+            config_json=self.config_json and self.config_json.absolute(),
+        )
+        for case in batch.cases:
             case.output.prepare()
             case.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
             case.strategy_json_path.write_text(
                 case.strategy.to_json(),
                 encoding="utf-8",
             )
-        config_path = self.config_json_path
+        config_path = batch.config_json_path
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(self.to_json(), encoding="utf-8")
+        config_path.write_text(batch.to_json(), encoding="utf-8")
 
         merged_env = dict(env or {})
         if (
@@ -388,7 +407,7 @@ class StrategySimulationBatch:
 
         return SimulationBatchResult(
             summary=json.loads(completed.stdout),
-            outputs={case.name: case.output for case in self.cases},
+            outputs={case.name: case.output for case in batch.cases},
             stdout=completed.stdout,
             stderr=completed.stderr,
         )
@@ -431,6 +450,13 @@ class StrategySimulation:
     #: Simulation-only: a live run starts from the account.
     starting_positions: Mapping[str, int | float] = field(default_factory=dict)
     strategy_json: Path | None = None
+    include_funding: bool = False
+    funding_root: Path | None = None
+    #: Settle Pendle YT interest and PT/YT maturities, keeping
+    #: ``yield_fee_rate`` of the interest for Pendle (default 0.05).
+    include_yield: bool = False
+    yield_fee_rate: float | None = None
+    include_markouts: bool = False
 
     def to_dict(self) -> JsonObject:
         payload: JsonObject = {
@@ -447,6 +473,16 @@ class StrategySimulation:
             "tick_sizes": dict(self.tick_sizes),
             "output": self.output.to_dict(),
         }
+        if self.include_funding:
+            payload["include_funding"] = True
+            if self.funding_root is not None:
+                payload["funding_root"] = str(self.funding_root)
+        if self.include_yield:
+            payload["include_yield"] = True
+            if self.yield_fee_rate is not None:
+                payload["yield_fee_rate"] = self.yield_fee_rate
+        if self.include_markouts:
+            payload["include_markouts"] = True
         _add_simulator_payload(payload, self.simulator)
         if self.init_ns is not None:
             payload["init_ns"] = self.init_ns
@@ -487,14 +523,15 @@ class StrategySimulation:
         cargo: str = "cargo",
         env: Mapping[str, str] | None = None,
     ) -> SimulationResult:
-        self.output.prepare()
-        config_path = self.output.directory / "simulation.json"
-        self.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
-        self.strategy_json_path.write_text(
-            self.strategy.to_json(),
+        simulation = _with_absolute_output(self)
+        simulation.output.prepare()
+        config_path = simulation.output.directory / "simulation.json"
+        simulation.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
+        simulation.strategy_json_path.write_text(
+            simulation.strategy.to_json(),
             encoding="utf-8",
         )
-        config_path.write_text(self.to_json(), encoding="utf-8")
+        config_path.write_text(simulation.to_json(), encoding="utf-8")
 
         merged_env = dict(env or {})
         if (
@@ -516,7 +553,7 @@ class StrategySimulation:
 
         return SimulationResult(
             summary=json.loads(completed.stdout),
-            output=self.output,
+            output=simulation.output,
             stdout=completed.stdout,
             stderr=completed.stderr,
         )
@@ -564,11 +601,26 @@ def run_strategy_simulation_binary(
             "--config",
             str(config_path),
         ]
-    return subprocess.run(
-        command,
-        cwd=repo_root,
-        env=run_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    def invoke() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command,
+            cwd=repo_root,
+            env=run_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    result = invoke()
+    # Funding coverage is checked before any outputs are opened. Only fetch
+    # on that preflight failure, so cached runs never need object storage.
+    if result.returncode and "missing or invalid funding coverage for " in result.stderr:
+        from monte.market_data.funding import prefetch_funding
+
+        payload = json.loads((repo_root / config_path).read_text(encoding="utf-8"))
+        try:
+            if prefetch_funding(payload, run_env, repo_root):
+                return invoke()
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+            result.stderr += f"Funding prefetch failed: {error}\n"
+    return result

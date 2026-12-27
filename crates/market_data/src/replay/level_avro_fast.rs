@@ -367,6 +367,7 @@ fn is_string(node: &Node) -> bool {
 // ---------------------------------------------------------------------------
 
 enum LevelRootFieldOp {
+    SnapshotKind,
     ReceivedTimestampNs,
     TimestampNs,
     SourceSequence(NullableKind),
@@ -380,6 +381,10 @@ enum LevelTradeFieldOp {
     Price,
     Size,
     TradeId(NullableKind),
+    GumTransaction,
+    Buyer,
+    Seller,
+    BatchStart,
     TradeType(NullableKind),
     TakerOrderId(NullableKind),
     MakerOrderId(NullableKind),
@@ -428,6 +433,9 @@ impl LevelArchivePlan {
                     has_ts = true;
                     root_fields.push(LevelRootFieldOp::TimestampNs);
                 }
+                "snapshotKind" if is_int_or_long(&plan[*field_node]) => {
+                    root_fields.push(LevelRootFieldOp::SnapshotKind);
+                }
                 "sourceSequence" => root_fields.push(LevelRootFieldOp::SourceSequence(
                     compile_nullable(plan, *field_node, is_int_or_long)?,
                 )),
@@ -471,12 +479,14 @@ impl LevelArchivePlan {
         let plan = &schema.plan;
         let mut received_timestamp_ns = 0i64;
         let mut timestamp_ns = 0i64;
+        let mut snapshot_kind = 0;
         let mut source_sequence = None;
         let mut tick_size = None;
         let mut payload = None;
         for op in &self.root_fields {
             match op {
                 LevelRootFieldOp::ReceivedTimestampNs => received_timestamp_ns = read_long(input)?,
+                LevelRootFieldOp::SnapshotKind => snapshot_kind = read_long(input)?,
                 LevelRootFieldOp::TimestampNs => timestamp_ns = read_long(input)?,
                 LevelRootFieldOp::SourceSequence(kind) => {
                     source_sequence = read_nullable(*kind, input, read_long)?;
@@ -491,6 +501,7 @@ impl LevelArchivePlan {
             }
         }
         Ok(ArchivedRecord {
+            snapshot_kind,
             received_timestamp_ns,
             timestamp_ns,
             source_sequence,
@@ -541,7 +552,11 @@ impl LevelArchivePlan {
                 let mut side = ArchivedSide::Buy;
                 let mut price = 0.0;
                 let mut size = 0.0;
+                let mut trade_id = None;
+                let mut buyer = None;
+                let mut seller = None;
                 let mut trade_id_core_seq = None;
+                let mut batch_start = false;
                 let mut trade_type = None;
                 let mut taker_order_id = None;
                 let mut maker_order_id = None;
@@ -559,15 +574,15 @@ impl LevelArchivePlan {
                         LevelTradeFieldOp::Side(map) => side = map.decode(input)?,
                         LevelTradeFieldOp::Price => price = read_double(input)?,
                         LevelTradeFieldOp::Size => size = read_double(input)?,
+                        LevelTradeFieldOp::BatchStart => batch_start = read_bool(input)?,
                         LevelTradeFieldOp::TradeId(kind) => {
                             trade_id_core_seq = read_nullable(*kind, input, |i| {
-                                Ok(
-                                    super::level_archive::ArchivedAtlasCoreSeq::from_str_inline(
-                                        read_str(i)?,
-                                    ),
-                                )
-                            })?;
+                                Ok(crate::atlas::parse_trade_core_seq(read_str(i)?))
+                            })?.flatten();
                         }
+                        LevelTradeFieldOp::GumTransaction => trade_id = Some(read_str(input)?.into()),
+                        LevelTradeFieldOp::Buyer => buyer = Some(read_str(input)?.into()),
+                        LevelTradeFieldOp::Seller => seller = Some(read_str(input)?.into()),
                         LevelTradeFieldOp::TradeType(kind) => {
                             trade_type = read_nullable(*kind, input, |i| {
                                 Ok(ArchivedTradeType::from_str_inline(read_str(i)?))
@@ -619,7 +634,11 @@ impl LevelArchivePlan {
                     side,
                     price,
                     size,
+                    trade_id,
                     trade_id_core_seq,
+                    buyer,
+                    seller,
+                    batch_start,
                     trade_type,
                     taker_order_id,
                     maker_order_id,
@@ -646,6 +665,11 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
     let mut has_side = false;
     let mut has_price = false;
     let mut has_size = false;
+    // Only Gum needs the full transaction string. Other level archives
+    // continue parsing ATLAS sequence IDs in place without allocating.
+    let gum = ["buyer", "seller"].iter().all(|key| {
+        fields.iter().any(|(name, node)| name == *key && matches!(plan[*node], Node::String))
+    });
     let mut ops = Vec::with_capacity(fields.len());
     for (name, field_node) in fields {
         match name.as_str() {
@@ -667,6 +691,14 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
                 has_size = true;
                 ops.push(LevelTradeFieldOp::Size);
             }
+            "batchStart" if matches!(plan[*field_node], Node::Boolean) => {
+                ops.push(LevelTradeFieldOp::BatchStart)
+            }
+            "tradeId" if gum && matches!(plan[*field_node], Node::String) => {
+                ops.push(LevelTradeFieldOp::GumTransaction)
+            }
+            "buyer" if gum => ops.push(LevelTradeFieldOp::Buyer),
+            "seller" if gum => ops.push(LevelTradeFieldOp::Seller),
             "tradeId" => ops.push(LevelTradeFieldOp::TradeId(compile_nullable(
                 plan,
                 *field_node,
@@ -687,11 +719,9 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
                 *field_node,
                 |n| matches!(n, Node::String),
             )?)),
-            "blockTrade" => ops.push(LevelTradeFieldOp::BlockTrade(compile_nullable(
-                plan,
-                *field_node,
-                |n| matches!(n, Node::Boolean),
-            )?)),
+            "blockTrade" | "isBlockTrade" => ops.push(LevelTradeFieldOp::BlockTrade(
+                compile_nullable(plan, *field_node, |n| matches!(n, Node::Boolean))?,
+            )),
             "rpi" => ops.push(LevelTradeFieldOp::Rpi(compile_nullable(
                 plan,
                 *field_node,

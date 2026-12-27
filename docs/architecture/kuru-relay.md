@@ -90,7 +90,8 @@ Running a strategy (onboarding, config, env vars):
     intent reverts with `StaleAuthorizationEpoch` stops and must restart.
 - The venue locks the account and every trading key at startup, so two
   strategies cannot share either.
-- `kuru2_onboard` grants a key and installs its delegation in one Relay
+- `kuru2_onboard` verifies the external owner signature on a time-limited
+  TRADE grant, grants a key and installs its delegation in one Relay
   message, on a socket for the account the grant is for. The key cannot
   trade the account yet, so it logs in wallet-only (no `uid`).
 
@@ -324,7 +325,9 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
      block until one is stamped strictly after that deadline (up to 10 s
      more), as in [Lost Replies](#lost-replies). After that block, no intent
      of this run can still land.
-  3. Read every slot pinned to that finalized block, cancel every occupied
+  3. Read the authorization epoch again, since a grant or revocation may be
+     what stopped the run.
+  4. Read every slot pinned to that finalized block, cancel every occupied
      slot with the first key, and read the slots again pinned to the cancel's
      receipt block, as startup does (up to three rounds). Logs read `resting
      at shutdown`. A cancel Relay's wrapper caught fails the sweep (and

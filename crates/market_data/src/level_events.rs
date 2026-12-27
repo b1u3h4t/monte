@@ -8,8 +8,8 @@
 
 use crate::live_publish::{LiveBookLevel, LiveMarketDataUpdate};
 use crate::recorder_common::side_avro_enum;
-use monte_core::Side;
 use apache_avro::types::Value;
+use monte_core::Side;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Level {
@@ -22,6 +22,46 @@ pub(crate) struct LevelChange {
     pub side: Side,
     pub price: f64,
     pub size: f64,
+}
+
+/// Normalize aggregate depth and already-filtered aggressor trades without
+/// venue-specific trade fields. Preserve each row's venue time even when
+/// multiple rows share one live envelope.
+pub(crate) fn full_level_updates<E: TradeExtra>(
+    instrument: &monte_core::InstrumentId,
+    payload: &LevelPayload<E>,
+    venue_ns: i64,
+    received_ns: i64,
+) -> anyhow::Result<Vec<LiveMarketDataUpdate>> {
+    use crate::replay::level_archive::{LevelEvent, LevelEventKind};
+    let kind = match payload {
+        LevelPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
+            snapshot_kind: 0,
+            bids: bids.clone(),
+            asks: asks.clone(),
+        },
+        LevelPayload::Trade {
+            side, price, size, trade_id, extra,
+        } => LevelEventKind::Trade {
+            side: *side,
+            price: *price,
+            size: *size,
+            book_trade: true,
+            extra: extra.level_trade_extra(trade_id),
+        },
+        LevelPayload::L2Update { changes } => LevelEventKind::L2Update {
+            changes: changes.clone(),
+        },
+    };
+    let event = LevelEvent {
+        timestamp_ns: received_ns,
+        venue_timestamp_ns: crate::replay::venue_time(venue_ns, received_ns),
+        source_sequence: None,
+        kind,
+    };
+    Ok(crate::live_publish::live_updates_from_market_data_updates(
+        event.into_updates(instrument.clone())?,
+    ))
 }
 
 /// The side a venue's trades record.
@@ -79,6 +119,17 @@ pub(crate) fn parse_tick_size(raw: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
+/// Lighter sends newest-first prints and a separate liquidation array.
+/// Sort consecutive identified trades together. Book events, message
+/// boundaries and older live trades without IDs must stay in place.
+pub(crate) fn order_lighter_trades<T>(rows: &mut [T], id: impl Fn(&T) -> Option<u64>) {
+    for trades in rows.split_mut(|row| id(row).is_none()) {
+        if trades.len() > 1 {
+            trades.sort_by_key(&id);
+        }
+    }
+}
+
 /// Whether a trade printed anything. A trade with no price or size says
 /// nothing about the market, and a signal that took its price for a real one
 /// would be wrong; the live stream and replay both drop one on every venue
@@ -109,6 +160,11 @@ pub(crate) fn is_book_trade_type(trade_type: Option<&str>) -> bool {
 /// A venue's trade fields beyond side, price, size and trade id.
 pub(crate) trait TradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)>;
+
+    /// Metadata passed to the shared normalizer for full-image venues.
+    fn level_trade_extra(&self, _trade_id: &str) -> crate::replay::level_archive::LevelTradeExtra {
+        Default::default()
+    }
 
     /// Whether the trade printed on the order book. Only a venue that sends
     /// trades which are not order-book trades overrides this.

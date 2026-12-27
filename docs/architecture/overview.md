@@ -149,7 +149,7 @@ In flow order:
   iteration or live single-packet processing, absolute `TimeClock` schedules,
   caller timer clocks (signal sampling's `ClockSampler`s), and handler
   deadlines (`EventLoopHandler::next_deadline_ns`, such as a paused
-  strategy's PnL-mark resume).
+  strategy's PnL-mark resume or a simulated order event).
 - **Terminal consumers** sit at the end of the signal graph; nothing in the
   graph depends on their output.
 
@@ -159,6 +159,11 @@ In flow order:
   strategy mode filter them; `OrderManager` turns accepted intents into
   `OrderRequest`s; `StrategyRunner` sends them through an `ExecutionVenue`
   (a live venue adapter or the exchange simulator).
+- **After a disconnect**, workers that can resume trading use
+  [RecoveryManager](https://github.com/monad-xyz/monte/blob/main/crates/venues/src/recovery/README.md)
+  to check outstanding orders, fills and the position or balance before trading resumes.
+  Some workers publish fills through their own order tracker and pass its results
+  to the manager. Kraken Futures reconnects for cleanup only.
 - **Fills update positions before actors reevaluate,** so every actor sees
   the new local and projected position. A stale response can stay in the
   response log without changing order state. See

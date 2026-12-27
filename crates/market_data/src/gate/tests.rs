@@ -93,6 +93,9 @@ fn with_gate(
             ("GATE_PERP_WS_URL", None),
             ("GATE_OBU_DEPTH", None),
             ("GATE_CATEGORY", category),
+            // Frames are timestamped before taking the shared recorder env
+            // lock. Cover the same minute of history as the replay assertions.
+            ("INITIAL_LOOKBACK_SECONDS", Some("60")),
         ],
         body,
     );
@@ -311,6 +314,11 @@ fn records_and_replays_spot_and_perp_with_microsecond_venue_timestamps() {
                 (chrono::Utc::now().timestamp_nanos_opt().unwrap() + 60_000_000_000) as u64;
             let files = segment_files(&market_data.join("gate/spot/events/BTC_USDT"));
             assert_eq!(files.len(), 1, "expected 1 spot segment");
+            let raw = crate::test_env::archived_rows(&files[0]);
+            assert!(raw[0]["firstUpdateId"].is_null());
+            assert_eq!(raw[1]["firstUpdateId"], 101);
+            assert_eq!(raw[1]["sourceSequence"], 102);
+            assert!(raw[2]["firstUpdateId"].is_null());
             let def: gate::MarketDefinition = segment_definition(&files[0]);
             assert_eq!(def.instrument, "GATE.BTCUSDT");
             assert_eq!(def.contract_value, None);
@@ -659,7 +667,8 @@ fn records_and_replays_sbe_spot_and_perp() {
     use crate::gate::sbe::test_encode::{encode_futures_trades, encode_obu, encode_spot_trade};
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now_us = chrono::Utc::now().timestamp_micros();
+    // Simulate a wait longer than the production lookback without sleeping.
+    let now_us = (chrono::Utc::now() - chrono::Duration::seconds(10)).timestamp_micros();
     let t1_us = now_us + 100;
     let t1_pub_us = t1_us + 300;
     let t2_us = now_us + 200;

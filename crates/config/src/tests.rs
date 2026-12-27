@@ -656,7 +656,15 @@ fn rejects_invalid_runtime_and_venue_configs() {
         (
             "rejects_unknown_venue_type",
             valid_runtime_json().replace("\"type\": \"Kuru2\"", "\"type\": \"OtherVenue\""),
-            Json("OtherVenue"),
+            Json("unknown venue type OtherVenue"),
+        ),
+        (
+            "reports_unknown_venue_type_before_fee_settings",
+            valid_runtime_json().replace(
+                "\"type\": \"Kuru2\"",
+                "\"type\": \"OtherVenue\", \"maker_fee_bps\": 1.0",
+            ),
+            Json("unknown venue type OtherVenue"),
         ),
         (
             "rejects_runtime_actor_instrument_that_does_not_match_single_venue",
@@ -846,6 +854,88 @@ fn strategy_with(field: &str) -> String {
         "\"max_short_position\": 500000",
         &format!("\"max_short_position\": 500000,\n      {field}"),
     )
+}
+
+#[test]
+fn order_reference_aliases_must_agree() {
+    let config = |entries: &str| {
+        StrategyConfig::from_json(
+            &strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#))
+                .replace("KURU2.MONUSDC", "KURU1.MONUSDC"),
+        )
+    };
+    for entries in [
+        r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU.MONUSDC":"Midpoint:okx""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU1.MONUSDC":"Midpoint:okx""#,
+    ] {
+        let error = config(entries).unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting order_reference_price for KURU1.MONUSDC"),
+            "{error}"
+        );
+    }
+    let same = config(r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(same.order_reference_price.unwrap().signal_ids().len(), 1);
+}
+
+#[test]
+fn runtime_preserves_order_reference_entries_for_validation() {
+    let load = |entries: &str| {
+        let strategy = strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#));
+        RuntimeConfig::from_json(&valid_runtime_json_with_strategy(&strategy))
+    };
+    for (entries, instrument) in [
+        (
+            r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"LinearCombination:fair""#,
+            "KURU2.MONUSDC",
+        ),
+        (
+            r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+            "KURU1.MONUSDC",
+        ),
+    ] {
+        assert_json_error_contains(
+            load(entries),
+            &format!("strategy: conflicting order_reference_price for {instrument}"),
+        );
+    }
+    let same = load(r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(
+        same.strategy
+            .order_reference_price
+            .unwrap()
+            .signal_ids()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn validates_order_reference_price() {
+    for value in [r#""Midpoint:okx""#, r#"{"KURU2.MONUSDC":"Midpoint:okx"}"#] {
+        let config = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap();
+        assert!(config.order_reference_price.is_some());
+        assert!(config.pnl_mark_signal.is_none());
+    }
+    for value in [
+        r#""Midpoint:unknown""#,
+        r#"{"OKX.MONUSDT":"Midpoint:okx"}"#,
+        "{}",
+        r#"{"KURU2.MONUSDC":"Midpoint:unknown"}"#,
+    ] {
+        let error = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("order_reference_price"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1732,6 +1822,18 @@ fn parses_hyperliquid_venue() {
     let venue = config.venues[0].as_hyperliquid().unwrap();
     assert_eq!(venue.network, Some(HyperliquidNetworkConfig::Testnet));
     assert!(venue.account_address.is_some());
+    assert_eq!(venue.vault_address, None);
+
+    let venue = format!(
+        "{HYPERLIQUID_VENUE},\n    \"vault_address\": \
+         \"0x076c54ad0d44620723cf7a3280455a09382478bb\""
+    );
+    let config = RuntimeConfig::from_json(&hyperliquid_runtime_json(&venue)).unwrap();
+    let venue = config.venues[0].as_hyperliquid().unwrap();
+    assert_eq!(
+        venue.vault_address.as_deref(),
+        Some("0x076c54ad0d44620723cf7a3280455a09382478bb")
+    );
 }
 
 #[test]
@@ -1768,6 +1870,18 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
         (
             format!("{HYPERLIQUID_VENUE},\n    \"account_address\": \"0x1234\""),
             "venue.account_address: must be a 0x-prefixed 20-byte hex address",
+        ),
+        (
+            format!("{HYPERLIQUID_VENUE},\n    \"vault_address\": \"0x1234\""),
+            "venue.vault_address: must be a 0x-prefixed 20-byte hex address",
+        ),
+        (
+            format!(
+                "{HYPERLIQUID_VENUE},\n    \"vault_address\": \
+                 \"0x076c54ad0d44620723cf7a3280455a09382478bb\",\n    \"account_address\": \
+                 \"0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a\""
+            ),
+            "venue.account_address: not used with vault_address",
         ),
     ] {
         assert_validation_message_contains(
@@ -2499,6 +2613,10 @@ fn strategy_validation_applies_each_actors_venue_rules() {
         "actors[0].post_only: CRYSTAL only accepts post-only resting orders",
     );
     StrategyConfig::from_json(&on("CRYSTAL.MONUSDC", ", \"post_only\": true")).unwrap();
+    assert_validation_message_contains(
+        StrategyConfig::from_json(&on("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", "")),
+        "actors[0]: PENDLE is an AMM pool that only accepts IOC swaps and does not support a Quoter",
+    );
 }
 
 /// The error a rejected config must report: which path (validation or JSON
@@ -2878,12 +2996,16 @@ fn venues_share_a_key_only_where_their_nonces_cannot_collide() {
 
 #[test]
 fn a_key_shares_one_account_nonce_sender_and_one_relay_signer_at_most() {
-    use KeyUse::{AccountNonce, RelayIntents, Unshared};
+    use KeyUse::{AccountNonce, RelayIntents, SolanaBlockhash, Unshared};
     assert!(KeyUse::can_share(&[Unshared]));
     assert!(KeyUse::can_share(&[RelayIntents, AccountNonce]));
+    assert!(KeyUse::can_share(&[SolanaBlockhash, SolanaBlockhash]));
     assert!(!KeyUse::can_share(&[AccountNonce, AccountNonce]));
     assert!(!KeyUse::can_share(&[RelayIntents, RelayIntents]));
     assert!(!KeyUse::can_share(&[Unshared, RelayIntents]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, AccountNonce]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, RelayIntents]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, Unshared]));
 }
 
 /// Every actor trades on some venue, each instrument on one, and every venue

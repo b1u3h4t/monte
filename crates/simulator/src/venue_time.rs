@@ -12,10 +12,14 @@ use std::collections::BTreeMap;
 /// whether the recording's clock quality suits their simulation.
 pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
     // Chain replay uses block or checkpoint time only as a replay clock.
-    // HelloTrade records receive time alone.
+    // HelloTrade has no venue clock. PENDLELOB uses block time only for
+    // trade pricing because the book has no corresponding clock.
     let source = SourceExchange::from_instrument(instrument);
     !source.is_onchain()
-        && source != SourceExchange::HelloTrade
+        && !matches!(
+            source,
+            SourceExchange::HelloTrade | SourceExchange::PendleLob
+        )
         && crate::OrderBookExchangeSimulator::simulates(instrument)
 }
 
@@ -29,7 +33,8 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
 ///   never reorders the instrument's stream. The level queue model was
 ///   measured on that order.
 /// - An untimed empty book clears liquidity at receipt, when the recorder
-///   detected the loss. Backdating it would erase earlier liquidity.
+///   detected the loss. Untimed Kalshi venue snapshots also take receipt
+///   time so a reseed cannot restore liquidity during the outage.
 /// - **Other updates with no venue time take the one before them,** as a
 ///   recorder's minute image shows the book as of the update before it.
 ///   Updates before an instrument's first venue time take that first one,
@@ -57,26 +62,11 @@ pub fn venue_time_packets(
         let first_venue_ns = updates
             .iter()
             .find_map(|(_, update)| update.header.venue_timestamp_ns);
-        let mut floor: Option<Timestamp> = None;
+        let mut clock = VenueTimeClock::new(first_venue_ns);
         for (order, update) in updates {
-            let venue_ns = match (update.header.venue_timestamp_ns, floor, first_venue_ns) {
-                (Some(venue_ns), _, _) => venue_ns,
-                (None, _, _)
-                    if update
-                        .as_book_snapshot()
-                        .is_some_and(|book| book.bids.is_empty() && book.asks.is_empty())
-                        && !update.is_recorder_book_snapshot() =>
-                {
-                    update.timestamp()
-                }
-                (None, _, None) => update.timestamp(),
-                (None, Some(floor), Some(_)) => floor,
-                (None, None, Some(first)) => first.min(update.timestamp()),
-            };
-            let venue_ns = floor.map_or(venue_ns, |floor| venue_ns.max(floor));
-            floor = Some(venue_ns);
             let mut update = update.clone();
-            update.set_timestamp(venue_ns);
+            clock.restamp(&mut update);
+            let venue_ns = update.timestamp();
             stamped.push((venue_ns, order, update));
         }
     }
@@ -85,6 +75,47 @@ pub fn venue_time_packets(
         .into_iter()
         .map(|(_, _, update)| MarketDataPacket::single(update))
         .collect()
+}
+
+/// Venue-time stamping state for one instrument across all replay windows.
+pub struct VenueTimeClock {
+    first_venue_ns: Option<Timestamp>,
+    floor: Option<Timestamp>,
+}
+
+impl VenueTimeClock {
+    /// Pass the first venue timestamp in the run, or None for an untimed feed.
+    pub fn new(first_venue_ns: Option<Timestamp>) -> Self {
+        Self {
+            first_venue_ns,
+            floor: None,
+        }
+    }
+
+    /// Apply the same timestamp rules as [`venue_time_packets`] in replay order.
+    pub fn restamp(&mut self, update: &mut MarketDataUpdate) {
+        let venue_ns = match (
+            update.header.venue_timestamp_ns,
+            self.floor,
+            self.first_venue_ns,
+        ) {
+            (Some(venue_ns), _, _) => venue_ns,
+            (None, _, _)
+                if update.as_book_snapshot().is_some_and(|book| {
+                    update.header.source_exchange == SourceExchange::Kalshi
+                        || (book.bids.is_empty() && book.asks.is_empty())
+                }) && !update.is_recorder_book_snapshot() =>
+            {
+                update.timestamp()
+            }
+            (None, _, None) => update.timestamp(),
+            (None, Some(floor), Some(_)) => floor,
+            (None, None, Some(first)) => first.min(update.timestamp()),
+        };
+        let venue_ns = self.floor.map_or(venue_ns, |floor| venue_ns.max(floor));
+        self.floor = Some(venue_ns);
+        update.set_timestamp(venue_ns);
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +152,8 @@ mod tests {
             "BINANCE.BTCGBP",
             "COINBASE.BTCUSD",
             "EDGEX.BTCUSDCP",
+            "KALSHI.KXBTC-26DEC31-T100000",
+            "KALSHI.PERP.XRPUSDP",
             "EXTENDED.BTCUSDCP",
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
@@ -135,6 +168,9 @@ mod tests {
         }
         for instrument in [
             "HELLOTRADE.BTCUSDCP",
+            "ASTER.BTCUSDTP",
+            "BULLET.BTCUSDCP",
+            "GUM.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
             "KURU1.MONUSDC",
             "KURU2.MONUSDC",
@@ -143,6 +179,8 @@ mod tests {
             "SLIPSTREAM.99901.HYPEUSDC_100",
             "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
             "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert!(!supported(instrument), "{instrument}");
         }
@@ -253,6 +291,30 @@ mod tests {
         let stamped = venue_time_packets(&packets, supports_venue_time);
         let times: Vec<_> = stamped.iter().map(MarketDataPacket::timestamp).collect();
         assert_eq!(times, [90, 90, 90, 200, 200]);
+    }
+
+    #[test]
+    fn kalshi_untimed_reseed_cannot_restore_liquidity_during_a_gap() {
+        let instrument = "KALSHI.TEST";
+        let snapshot = |ts, asks: Vec<FeedBookLevel>| {
+            MarketDataPacket::book_snapshot(BookSnapshot::new(
+                ts,
+                instrument,
+                Vec::<FeedBookLevel>::new(),
+                asks,
+            ))
+        };
+        let packets = [
+            MarketDataPacket::single(trade(instrument, 70, Some(60))),
+            snapshot(100, vec![]),
+            snapshot(200, vec![FeedBookLevel::aggregate(0.50, 5.)]),
+            MarketDataPacket::single(image(instrument, 220)),
+        ];
+        let stamped = venue_time_packets(&packets, supports_venue_time);
+        // The venue seed must wait for receipt. The subsequent recorder
+        // image still inherits the preceding timestamp.
+        let times: Vec<_> = stamped.iter().map(MarketDataPacket::timestamp).collect();
+        assert_eq!(times, [60, 100, 200, 200]);
     }
 
     #[test]

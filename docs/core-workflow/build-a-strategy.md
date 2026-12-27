@@ -11,8 +11,8 @@ New to market-making concepts (`edge`, `skew`, `iterations`, `GTC`/`IOC`,
 Key rules:
 
 - **You configure a Strategy in Python and run it in Rust.** `Strategy`
-  collects the Signals its Actor valuations and PnL mark reference and infers
-  the feeds; you list neither.
+  collects the Signals used for Actor valuations, the PnL mark and the order
+  reference price. It infers the required feeds unless you supply them explicitly.
 - **Simulation runs the same code as live.** Signals, Actors, and the order
   manager run unchanged; the exchange simulator stands in for the venue.
 - **Simulated fills pay fees,** by default each venue's lowest-volume tier;
@@ -40,6 +40,8 @@ Concepts: [Strategies](../concepts/strategies/README.md),
 - [Workflow](#workflow)
 - [Configure Actors and Strategy](#configure-actors-and-strategy)
 - [Run A Strategy Simulation](#run-a-strategy-simulation)
+- [Funding in perpetual simulations](#funding-in-perpetual-simulations)
+- [Fill markouts in simulations](#fill-markouts-in-simulations)
 - [Compare Parameterizations](#compare-parameterizations)
 - [Outputs](#outputs)
 - [Validation](#validation)
@@ -56,6 +58,12 @@ Signals define fair value; Actors consume it. A Strategy config bundles the
 Signals, Actors, risk parameters, and PnL monitor parameters.
 
 ## Configure Actors and Strategy
+
+Suppose the MON/USDC book on KURU2 is thin. You can use the midpoint of
+a more liquid market for the [order reference price](../concepts/strategies/config.md#order-reference-price).
+Here the Quoter prices orders around a blend of Coinbase and OKX prices.
+The price collar blocks orders more than 500 basis points (5%) from the
+Coinbase midpoint. The example assumes USD, USDT and USDC trade at parity.
 
 ```python
 from monte.fit_signals import SpreadFilteredMidpointFitSignal
@@ -91,6 +99,8 @@ pnl_mark_signal = SpreadFilteredMidpointFitSignal(
 
 strategy = Strategy(
     actors=[quoter],
+    order_reference_price=Midpoint("COINBASE.MONUSD"),
+    max_order_price_deviation_bps={instrument: 500},
     pnl_mark_signal=pnl_mark_signal,  # marks open inventory for PnL & drawdown monitoring
     pnl_monitor_params={
         "drawdown_reduce": 500,               # enter ReducePosition mode after $500 drawdown from peak PnL
@@ -100,8 +110,12 @@ strategy = Strategy(
 )
 ```
 
-`Strategy` includes the Signals referenced by Actor valuations and the PnL mark,
-and infers the required feeds from Actors and Signals. Parameter meanings are
+The Coinbase midpoint also sets the reference for the live order notional
+limit. The PnL monitor still marks inventory using the spread-filtered KURU2
+midpoint. If the Coinbase midpoint becomes invalid, the Strategy requests
+cancellation of working orders and blocks new orders until it recovers.
+
+Parameter meanings are
 in [Actors](../concepts/actors/README.md#shared-parameters) and
 [Strategy Config](../concepts/strategies/config.md#top-level-keys).
 
@@ -137,6 +151,7 @@ from pathlib import Path
 
 from monte.signals import Midpoint
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationOutput,
     SimulatorConfig,
@@ -180,9 +195,7 @@ simulation = StrategySimulation(
     output=output,
     simulator=SimulatorConfig(
         "KURU2.MONUSDC",
-        alo_submit_latency_ms=400,
-        non_alo_submit_latency_ms=400,
-        cancel_latency_ms=400,
+        ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
     ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
@@ -202,18 +215,16 @@ print(states)
 - **The same code path as live.** Signals, Actors, and the order manager run
   unchanged; the simulator answers in the same order-event shape a live
   venue does.
-- **Latency is set per instrument** in `SimulatorConfig`:
-  use `submit_latency_ms` and `cancel_latency_ms` for shared timing, or supply
-  `alo_submit_latency_ms`, `non_alo_submit_latency_ms` and `cancel_latency_ms`
-  as totals including venue speed bumps. On receive time these run to market-data arrival.
-  Set all three to `0` explicitly for a zero-latency baseline. In `--live-sim`,
-  provide each value globally or per instrument in `--sim-config`.
-  Modifies take the longer of the replacement’s submit delay and the cancel
-  delay, including speed bumps.
-  When replay supplies venue timestamps, `clock="venue"` matches on
-  the venue's own time instead, with
-  `response_latency_ms` from the venue to the Strategy; see
+- **Latency is set per instrument** by the `latency_model` in `SimulatorConfig`.
+  `ConstantReceive` takes fixed latencies for post-only submits, other submits
+  and cancels, each running to the market data that shows the request's effect.
+  Include any venue speed bump (a delay the venue adds to some requests).
+  Modifies take the longer of the submit and cancel latency. Set all three to
+  `0` for a zero-latency baseline.
+  When replay supplies venue timestamps, `ConstantVenue` matches on the venue's
+  own time instead, with `response_ms` from the venue to the Strategy; see
   [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time).
+  In `--live-sim`, set latencies in `--sim-config`.
 - **Passive orders queue behind real orders (FIFO queue priority)** at their
   price, and fill from recorded trades: a trade through our price (executing at
   or past our limit price) fills us, up to the trade's size. On a level venue
@@ -231,6 +242,108 @@ print(states)
 
 The full rules: [Execution And Simulator Semantics](../concepts/execution-and-simulator-semantics.md)
 and the [Simulator Fill Model](../concepts/simulator-fill-model/README.md).
+
+### Yield in Pendle simulations
+
+Interest on Pendle Yield Tokens (`YT`) and redemption at maturity are off by
+default. Set `include_yield=True` to count them; see
+[Yield and maturity](../venues/market-data/pendle.md#yield-and-maturity).
+
+### Funding in perpetual simulations
+
+Funding is off by default. Set `include_funding=True` on a
+`StrategySimulation` or `StrategySimulationBatch`. For example, given an
+existing perpetual batch and a configured remote research client, run
+
+```python
+from dataclasses import replace
+
+batch = replace(batch, include_funding=True)
+result = client.run_simulation_batch(batch)
+for name, summary in result.summary["strategies"].items():
+    print(name, summary["pnl"], summary["funding_quote"])
+```
+
+The signed `funding_quote` is already included in `pnl` and `closed_usd`.
+Adding it again would double-count funding.
+
+1. **Collection runs ahead of research.** Once deployed, the hourly
+   [collector](../operations/data-backfill/README.md#collection) saves settled
+   rates for registered perpetuals in the shared `univ` archive. Simulations
+   never contact exchanges.
+2. **Prefetch uses the trading window.** The remote client requests only the
+   UTC days overlapping `[start_ns, end_ns)` for simulated perpetuals and
+   nonzero perpetual starting positions across all cases, including static
+   hedges. Spot legs, reference feeds and warmup add no requests. The client
+   reuses cached daily files, though it can refresh their manifests. If the
+   window includes today, it also refreshes those instruments' rolling snapshots.
+3. **Replay checks coverage before trading.** Unsupported perpetuals and
+   missing coverage stop the run. A verified window with zero settlements
+   is valid. At each settlement, the simulator uses each case's position to
+   calculate the [payment](../operations/data-backfill/README.md#perpetual-funding)
+   and checks drawdown, even between market data packets.
+
+For example, extending a cached seven-day run by one completed UTC day
+requires just one more daily file per perpetual. If today's snapshot ends
+at 10:05 UTC, a run through 10:30 must wait for a later sync. After midnight
+UTC, replay requires the finalized file for the previous day.
+
+Locally, `batch.run(repo)` checks the cache first. With
+[object storage configured](../operations/data-backfill/README.md#coverage),
+the Python wrapper fetches on a coverage failure and retries once. The Rust
+CLI reads local files only.
+
+#### Reuse funding across a remote sweep
+
+If the books are already on the research host, `prefetch=False` skips book
+downloads and leaves funding prefetch enabled. For repeated runs over the
+same instruments and window, fetch and validate funding once, then skip both
+downloads on each run.
+
+```python
+client.prefetch_funding(batch)
+result = client.run_simulation_batch(batch, prefetch=False, prefetch_funding=False)
+```
+
+`client.prefetch_funding` uses `target/release/funding_sync` on the research
+host. Pass `binary=` to override its path. Replay still checks coverage on
+every run. To stage funding alongside book quality checks, use
+[`--funding-spec`](../market-data-quality.md#stage-funding-for-a-simulation).
+
+### Fill markouts in simulations
+
+Fill markouts are off by default so existing configs and run times stay
+unchanged. Set `include_markouts=True` on `StrategySimulation` or
+`StrategySimulationBatch` to score every fill against the Strategy's PnL mark
+at `0`, `1`, `2`, `4`, `8`, and `16` seconds after fill receipt. The PnL mark
+is `pnl_mark_signal`, or when unset, each traded instrument's own `Microprice`
+with `exclude_own_orders: true`:
+
+```python
+simulation = StrategySimulation(
+    ...,
+    include_markouts=True,
+)
+result = simulation.run(repo)
+print(result.summary["max_drawdown"])
+stats = result.summary["instr_stats"]["KURU2.MONUSDC"]
+print(stats["pnl_mark_signal"])
+for row in stats["markouts"]:
+    print(row["horizon_seconds"], row["num_fills"], row.get("net_markout_bps"))
+```
+
+Each entry in `instr_stats.<instrument>.markouts` reports `horizon_seconds`,
+`num_fills`, `num_unmarked`, `notional_quote`, `markout_quote` (gross, before
+fees), `fee_quote` (covering only the fills scored at that horizon), and
+`net_markout_bps` (`(markout_quote - fee_quote) / notional_quote * 10_000`,
+omitted when `num_fills == 0`). Both `max_drawdown` and `markouts` are before
+gas, like `pnl` and unlike `pnl_after_gas`. Enabling `include_markouts` never
+changes strategy decisions, fills, or CSV outputs.
+
+`instr_stats.<instrument>.pnl_mark_signal` names the Signal the fills were
+marked to. When comparing Strategies by markout, check that it matches: a
+different mark changes the numbers even for identical fills. See
+[Fill Edge vs. Markouts](post-trade-analysis.md#fill-edge-vs-markouts).
 
 ## Compare Parameterizations
 
@@ -281,9 +394,7 @@ batch = StrategySimulationBatch(
     end_ns=1792421820000000000,
     simulator=SimulatorConfig(
         "KURU2.MONUSDC",
-        alo_submit_latency_ms=400,
-        non_alo_submit_latency_ms=400,
-        cancel_latency_ms=400,
+        ConstantReceive(alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400),
     ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
@@ -298,9 +409,12 @@ print(batch_result.summary["strategies"])
 `simulation.run(...)` returns a `SimulationResult`:
 
 - `summary`: parsed summary JSON with aggregate counts, PnL, and
-  per-instrument stats. Single-case top-level fields are `pnl`, `closed_usd`
-  (realized cash flow in quote currency from fills, excluding unrealized
-  open-position value), and `instr_stats`; a batch summary maps each case name
+  per-instrument stats. Single-case top-level fields are `num_actions`, `pnl`,
+  `max_drawdown` (the largest `StrategyMetrics.drawdown` observed during the
+  run, omitted if the strategy never produced valid metrics), `closed_usd`
+  (cash flow in quote currency including any funding, excluding unrealized
+  open-position value), and `instr_stats` (which includes per-horizon
+  `markouts` when `include_markouts=True`); a batch summary maps each case name
   to its summary under `strategies`.
 - `summary_json`: the path of the same summary on disk, `summary.json` in the
   run's directory. Every run writes it; a batch writes each case's own summary
@@ -310,7 +424,8 @@ print(batch_result.summary["strategies"])
 `simulation.json`, `strategy.json`, and `summary.json`, and which CSVs to write there as
 `<name>.csv`: any of `"actions"`, `"responses"`, `"fills"`, and `"states"`
 (`SIMULATION_CSVS`). It writes none by default, leaving the summary as the
-whole result; `{"fills", "states"}` is a common choice. `result.actions_csv`,
+whole result; `{"fills", "states"}` is a common choice. A relative directory
+starts at Python's working directory, not the repository. `result.actions_csv`,
 `result.responses_csv`, `result.fills_csv`, and `result.states_csv` are each
 the file's path, or `None` when the run did not write it. Before running, a
 simulation deletes any of those four CSVs and any `summary.json` already in
@@ -319,7 +434,14 @@ earlier run behind; other files there are kept.
 
 - `actions_csv`: Strategy submits, cancels, modifies, and IOC submits with
   decision context, including `position_instr`, the instrument position at the
-  action.
+  action. For packet-driven actions, `trigger_exchange` and `trigger_instrument`
+  identify the feed that drove the decision, which can differ from the traded
+  instrument. External archives also supply `trigger_channel`,
+  `trigger_publisher_session_id`, `trigger_publisher_sequence` and
+  `trigger_source_sequence` when recorded. Use the same
+  [packet identifiers as live actions](../operations/live-strategies.md)
+  to compare decisions. Native archives lack the publisher envelope.
+  Unavailable fields and triggers for actions without a packet stay blank.
 - `responses_csv`: simulated `accepted`, `rejected`, `cancel_accepted`,
   `cancel_rejected`, and `expired` rows: every response but fills.
 - `fills_csv`: `fill` rows, with the same columns as `responses_csv`,
@@ -367,13 +489,13 @@ the live host measures, not by fitting simulated volume to live.
 
 ### Hyperliquid
 
-- **Simulate on venue time** (`clock="venue"`).
-- **Request latencies** (`alo_submit_latency_ms`, `non_alo_submit_latency_ms`,
-  `cancel_latency_ms`): the median trip
+- **Simulate on venue time** (`ConstantVenue`).
+- **Request latencies** (`alo_submit_ms`, `non_alo_submit_ms`, `cancel_ms`):
+  the median trip
   from the strategy's host to the venue; see
   [Hyperliquid order entry timestamps](../venues/order-entry/hyperliquid.md#timestamps).
   225 ms from the tok colo.
-- **`response_latency_ms`:** the median from a fill's Hyperliquid time to
+- **`response_ms`:** the median from a fill's Hyperliquid time to
   the strategy receiving it. 230 ms from the tok colo.
 - **Replay the colo the strategy trades from:** the feed's delay differs by
   colo.

@@ -56,13 +56,14 @@ strategy simulation.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `actors` | no | Actor configs. Each Actor has `type`, usually `instrument`, usually `valuation`, and actor-specific parameters. |
-| `signals` | no | Signal graph definitions used by Actors, PnL mark, and any composed Signals. |
+| `signals` | no | Signal graph definitions for Actor valuations, the PnL mark and the order reference price, including their dependencies. |
 | `feeds` | no | Feed subscriptions. Python `Strategy` normally infers these from Actors and Signals. |
 | `feed_settings` | no | Instrument-to-settings map: per-instrument Engine book depth and feed policies (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`, `caps_book_depth`), applied uniformly across `signal_sampling`, `strategy_simulation`, and `monte_bot`. Also whether the strategy needs each feed's book (`requires_book`). See [Feed settings](../concepts/strategies/config.md#feed-settings). |
 | `global_position_projectors` | no | Projectors that convert instrument positions into equivalent positions for actors, combining exposure across correlated or multi-venue instruments into one common unit so actors can skew and cap aggregate risk. |
-| `max_short_position` | no | Optional per-instrument short limit (e.g. with a limit of `100` and a long position of `+50`, up to `150` of working and new sells is allowed because `150 - 50 = 100` net short exposure). When an instrument's working and new sell quantity, less its position, would exceed it, a blocked sell submit is dropped and a blocked sell `ModifyLimit` is converted to a `Cancel` of the stale resting sell order. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
-| `max_order_price_deviation_bps` | no | Optional instrument-to-basis-points (`1 bps = 0.01%`) price collar (a hard band around the market price to block fat-finger or stale-model orders). When set for an instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose price deviates further than this from the instrument's own book `Microprice` (opposite-size-weighted BBO midpoint, excluding own resting orders; falling back to best bid or ask when one-sided) are blocked, with a blocked `ModifyLimit` converted to a `Cancel`. Fails closed if the book has no valid external reference price. |
-| `pnl_mark_signal` | no | Signal ID or instrument-to-Signal-ID map used to mark inventory for PnL monitoring. Formerly `pnl_valuation`, still accepted. |
+| `max_short_position` | no | Optional per-instrument short limit (e.g. with a limit of `100` and a long position of `+50`, up to `150` of working and new sells is allowed because `150 - 50 = 100` net short exposure). When an instrument's working and new sell quantity, less its position, would exceed it, a blocked sell is dropped. For a blocked modify the strategy also requests cancellation of the stale sell. For a blocked single-level `submit_then_cancel` replacement it requests cancellation of every cancellable order for that Actor on the affected side, including any older quote left resting after a rejected cancel. The same cancellation rules apply to replacements blocked by the price collar or submit rejection policy. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
+| `order_reference_price` | no | Signal ID for all traded instruments or a map from traded instrument to Signal ID. The [order reference price](../concepts/strategies/config.md#order-reference-price) applies to the price collar and maximum order notional. Unspecified instruments use their own book excluding own orders. An invalid configured reference blocks orders and triggers cancellation. |
+| `max_order_price_deviation_bps` | no | Instrument-to-basis-points map. Blocks `SubmitLimit`, `SubmitIoc` and `ModifyLimit` outside the configured deviation from the order reference price or when no valid reference is available. A blocked `ModifyLimit` becomes a `Cancel`. |
+| `pnl_mark_signal` | no | Signal ID or instrument-to-Signal-ID map used to mark inventory for PnL monitoring and fills for markouts. Defaults to each traded instrument's own `Microprice` with `exclude_own_orders: true`, which needs that instrument's feed and book ([details](../concepts/strategies/README.md#default-pnl-mark)). Formerly `pnl_valuation`, still accepted. |
 | `pnl_monitor_params` | yes | Drawdown and pause/resume parameters. |
 | `trading_hours` | no | `{"time_zone", "start", "end", "days"?}`: when the Strategy may place orders. IANA `time_zone`, `HH:MM` or `HH:MM:SS` local times; `days` from `Mon`..`Sun`, default every day. See [Trading hours](../concepts/strategies/config.md#trading-hours). |
 
@@ -113,7 +114,7 @@ must not contain `strategy` or `strategy_path`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_id` | yes | Strategy identifier in `StrategyName:identifier` form. |
-| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `EdgeX`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`, `Coinbase`, `Polymarket`, `Ondo`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
+| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `EdgeX`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`, `Coinbase`, `Phoenix`, `Polymarket`, `Ondo`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
 | `venues` | one of `venue`, `venues` | A list of venue configs, for a strategy trading several venues: one per instrument its actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
@@ -203,7 +204,7 @@ key only where their nonces cannot collide: at most one venue per key sends
 its own transactions (Crystal, `Kuru2` with `order_entry` `direct`),
 at most one signs Kuru Relay intents (`Kuru2` through Relay), and an
 AftermathPerps, HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, EdgeX, Extended, Coinbase,
-Polymarket, Ondo Perps, QFEX, Kalshi, or Travix venue shares its key with nothing.
+Polymarket, Ondo Perps, Phoenix, QFEX, Kalshi, or Travix venue shares its key with nothing.
 
 `venue` fields by `type`:
 
@@ -294,6 +295,14 @@ Polymarket, Ondo Perps, QFEX, Kalshi, or Travix venue shares its key with nothin
   `true`), `api_key_env` (default `QFEX_API_KEY`), `api_secret_env` (default
   `QFEX_API_SECRET`), and `shutdown_grace_secs`; see
   [QFEX Order Entry](../venues/order-entry/qfex.md).
+- `Phoenix`: `instrument` (`PHOENIX.<BASE>USDCP`), `tick_size`, `rpc_url`, and
+  optionally `send_urls`, `asset_id`, `rest_url`, `websocket_url`,
+  `program_id`, `trader_pda_index`, `subaccount_index` (must be `0`, cross-margin only), `compute_unit_limit`
+  (default `400000`), `priority_fee_lamports`, `max_priority_fee_lamports`
+  (default `100000`), `skip_preflight`,
+  `commitment` (default `confirmed`), `maker_fee_bps`, `taker_fee_bps`,
+  `keypair_path` (instead of `private_key_env`), and `shutdown_grace_secs`
+  (default `20`); see [Phoenix Eternal Order Entry](../venues/order-entry/phoenix.md).
 - `Kalshi`: `instrument` (`KALSHI.<TICKER>` or `KALSHI.PERP.<BASE><QUOTE>P`),
   `ticker`, `tick_size`, `target_base_quantity` (required for `event`,
   forbidden for `perp`), and optionally `category` (`event` default, or `perp`),
@@ -348,8 +357,8 @@ configuration.
 | `start_ts` | no | Sampling start timestamp. |
 | `end_ts` | no | Sampling end timestamp. |
 | `name` | no | Stable sampling run name used by helper-managed output paths. |
-| `output_path` | no | Direct output CSV path; must lie inside `SIGNAL_SAMPLING_ROOT` unless overridden with `--output-path`. |
-| `output_format` | no | Currently only `csv` is supported. Omitted defaults to CSV. |
+| `output_path` | no | Direct output path, a CSV file or, for `npy`, a directory; must lie inside `SIGNAL_SAMPLING_ROOT` unless overridden with `--output-path`. |
+| `output_format` | no | `csv` (the default) or [`npy`](../core-workflow/signal-sampling.md#npy-output). `--format` on the `signal_sampling` command line overrides it. |
 
 Sampler and lookahead objects also use `id` and `type`. Common sampler fields:
 
@@ -386,18 +395,21 @@ Single-case simulation:
   "strategy_path": "strategy.json",
   "market_data_root": "tests/fixtures/market_data",
   "instruments": ["KURU2.MONUSDC", "COINBASE.MONUSD"],
-  "start_ns": 1782694800000000000,
-  "end_ns": 1782694860000000000,
+  "start_ns": 1796396400000000000,
+  "end_ns": 1796396460000000000,
   "default_tick_size": 0.000001,
   "tick_sizes": {
     "KURU2.MONUSDC": 0.000001
   },
   "simulator": {
     "instrument": "KURU2.MONUSDC",
-    "alo_submit_latency_ms": 400,
-    "non_alo_submit_latency_ms": 400,
-    "cancel_latency_ms": 400,
-    "fill_delta_vs_md_ms": 0
+    "latency_model": {
+      "type": "constant_receive",
+      "alo_submit_ms": 400,
+      "non_alo_submit_ms": 400,
+      "cancel_ms": 400,
+      "fill_delta_vs_md_ms": 0
+    }
   },
   "output": {
     "fills_csv": "fills.csv",
@@ -424,6 +436,11 @@ Top-level simulation fields:
 | `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, EdgeX and Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
 | `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
+| `include_funding` | no | Replay [settled funding](../operations/data-backfill/README.md#perpetual-funding) on simulated perpetuals and nonzero perpetual starting positions. Unsupported perpetuals fail preflight. Defaults to `false` during archive rollout. Adds `funding_quote` to the summary. |
+| `funding_root` | no | Local funding archive root. Defaults to `MONTE_FUNDING_ROOT` when set, otherwise the `univ` sibling of `market_data_root`. |
+| `include_yield` | no | Settle [Pendle interest and maturity](../venues/market-data/pendle.md#yield-and-maturity) on simulated Pendle instruments and nonzero Pendle starting positions. Fails when the `pyIndex` history is missing. Defaults to `false`. Adds `yield_quote` to the summary. |
+| `yield_fee_rate` | no | Share of `YT` interest Pendle keeps, as a fraction from 0 to below 1. Defaults to `0.05`. |
+| `include_markouts` | no | Score simulated fills against each traded instrument's PnL mark (`pnl_mark_signal`, or its default) at `0`, `1`, `2`, `4`, `8`, and `16` s after fill receipt, adding `markouts` and the `pnl_mark_signal` they used to each instrument's `instr_stats` in `summary.json`. Defaults to `false` and is omitted from generated payloads when `false`. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
 | `simulator` | yes unless `simulators` is used | Single executable-instrument simulator config. |
 | `simulators` | yes unless `simulator` is used | Multiple simulator configs. Use either `simulator` or `simulators`, not both. |
@@ -447,31 +464,50 @@ are split into calls as live KURU2 order entry splits them.
 
 ### Simulator Timing
 
-Use integer milliseconds, including explicit zeroes. Measure from the request
-to the market data showing its effect on receive time, or to the venue stamp
-on venue time. See [latency parameters](../concepts/execution-and-simulator-semantics.md#latency-parameters)
-for examples and compatibility with `*_latency_to_md_ms`.
+`latency_model` sets how long requests and responses take, and which clock the
+simulator matches on. Its `type` is one of:
 
-Choose exactly one form per instrument. Both require `cancel_latency_ms`.
-Use `submit_latency_ms` alone for shared timing, or set both
-`alo_submit_latency_ms` and `non_alo_submit_latency_ms` for explicit totals.
-Monte rejects mixed or incomplete submit settings.
+| `type` | Fields | Matches on |
+| --- | --- | --- |
+| `"constant_receive"` | `alo_submit_ms`, `non_alo_submit_ms`, `cancel_ms`, and optional `fill_delta_vs_md_ms` | The recorder's receive time. Latencies run from the request to the market data showing its effect. |
+| `"constant_venue"` | `alo_submit_ms`, `non_alo_submit_ms`, `cancel_ms`, `response_ms` | The venue's own time. Latencies run from the request to the venue stamping it, and `response_ms` from the venue stamping any response to the Strategy receiving it. |
 
-A modify takes the longer of the replacement’s submit delay and the cancel
-delay, after applying any venue speed bumps. There is no separate modify setting.
+```json
+"latency_model": {
+  "type": "constant_receive",
+  "alo_submit_ms": 400,
+  "non_alo_submit_ms": 400,
+  "cancel_ms": 400
+}
+```
+
+Use integer milliseconds, including explicit zeroes. ALO (Add Liquidity Only)
+is `post_only: true`; every other submit, including an IOC, is non-ALO. Include
+any venue speed bump, as Monte adds none. A modify takes the longer of the
+replacement's submit latency and the cancel latency.
+
+`fill_delta_vs_md_ms` (default `0`) is the time from the market data that causes
+a fill to the Strategy receiving the fill. Use a negative value where your
+private fill report arrives before the public trade print. The simulator then
+looks ahead in the market data, so each request latency must be at least
+`-fill_delta_vs_md_ms`.
+
+`"constant_venue"` needs a venue with a fill model and a feed that can supply
+venue timestamps. Check clock alignment and timestamp coverage for your
+recording; see [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time).
+
+See [Latency Parameters](../concepts/execution-and-simulator-semantics.md#latency-parameters)
+for choosing a model and for examples, and
+[Moving Older Configs](../concepts/execution-and-simulator-semantics.md#moving-older-configs)
+if a config is refused for using an old latency setting.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `instrument` | required | Instrument whose order book the simulator executes against. |
-| `submit_latency_ms` | shared form only | Base delay for both submit classes. Monte adds the applicable Lighter speed bump. |
-| `alo_submit_latency_ms` | explicit form only | Total delay for ALO (Add Liquidity Only, `post_only: true`) submits. |
-| `non_alo_submit_latency_ms` | explicit form only | Total delay for IOC and non-ALO GTC submits, including any speed bump. |
-| `cancel_latency_ms` | required | Delay for a cancel. With shared timing only, Lighter adds its tier’s cancel speed bump. |
-| `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values model venues where your private fill acknowledgement arrives faster than the public market-data trade print; they use simulator lookahead and require submit and cancel latencies to be at least `-fill_delta_vs_md_ms`. |
-| `level_cancel_ahead_exponent` | `2` | Level (L2) venues only: because aggregate level feeds do not reveal whether a cancel came from ahead of or behind your order in the price queue, the simulator models the share of a level's canceled quantity taken from ahead of a simulated order as `(ahead / level) ^ exponent`. Must be positive and finite; `1` spreads cancels evenly through the queue. |
-| `clock` | `"receive"` | `"receive"` matches on the recorder's receive time. `"venue"` matches on the venue's own time: request latencies then run to the venue stamping the request, and `fill_delta_vs_md_ms` must be `0`. Requires a fill model and a feed that can supply venue timestamps. Check clock alignment and timestamp coverage for your recording. See [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time). |
-| `response_latency_ms` | `0` | With `clock: "venue"` only: delay from the venue stamping any response to the Strategy receiving it. |
-| `account_type` | `"premium"` (Lighter only) | Sets the default fee tier and automatic speed bumps. Explicit ALO and non-ALO timings already include speed bumps. |
+| `latency_model` | required | How long requests and responses take, as above. |
+| `level_queue_model` | `"power"` | Level venues only: selects how unexplained cancellations are allocated between ahead of and behind a resting simulated order. `"power"` (default) uses `(ahead / level) ^ level_cancel_ahead_exponent`; `"risk_averse"` allocates cancellations behind first (`share = 0`, advancing only when remaining depth drops below `ahead`). |
+| `level_cancel_ahead_exponent` | `2` | Level venues only: exponent `k` used by the `"power"` queue model. Must be positive and finite; `1` spreads cancels evenly through the queue. Cannot be set when `level_queue_model` is `"risk_averse"`. |
+| `account_type` | `"premium"` (Lighter only) | Sets the default fee tier. It does not change latency. |
 | `order_entry_mode` | `"single_key"` | Lighter Premium accepts `"split_maker_taker"` for independent maker and taker queues. |
 
 `instrument` must be on an order-by-order venue (Kuru, KURU2,
@@ -498,10 +534,12 @@ path. The Python API always names `summary_json`.
 | `states_csv` | Strategy mode changes: one row when the run is ready and one per mode change, with PnL, high-water mark, drawdown, fair value, and fair value validity. |
 | `summary_json` | The case's summary, the same JSON the run prints (for a batch, that case's entry under `strategies`), written once the run succeeds. |
 
-The summary JSON printed by the runner has top-level `pnl`, `closed_usd`
+The summary JSON printed by the runner has top-level `num_actions`, `pnl`, `closed_usd`
 (cash/realized PnL excluding the marked value of any open ending position,
-i.e. `pnl - ending_mark_value`), and `instr_stats`. Each traded instrument in
-`instr_stats` includes `ending_position`, `num_fills`, `volume`, `pass_volume`
+i.e. `pnl - ending_mark_value`), and `instr_stats`. `num_actions` counts all action
+records for the case across instruments, even when `actions_csv` is omitted.
+A modify counts as one action and contributes to both the submit and cancel
+attempt counters. Each traded instrument in `instr_stats` includes `ending_position`, `num_fills`, `volume`, `pass_volume`
 (passive/maker filled base volume), `aggr_volume` (aggressive/taker filled base
 volume), `num_submit_attempts`, `num_submit_rejects`, `num_submit_successes`,
 `num_cancel_attempts`, `num_cancel_rejects`, `num_cancel_successes`,

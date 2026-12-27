@@ -7,6 +7,7 @@ use crate::test_env::{
     Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, reconnect_books, pinging_socket,
     reconnecting_socket, replay_recent, run_until_done, scripted_socket, segment_definition,
     segment_files, serve_json, silent_socket, whole_books, with_recorder_env,
+    write_recorded_instruments,
 };
 use std::sync::atomic::Ordering;
 
@@ -118,15 +119,11 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &[("spot", "BTCUSDT"), ("perp", "BTCUSDT")],
         (&spot.url, &usdm.url),
         None,
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance spot websocket closed by the venue"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance spot websocket closed by the venue",
+        ),
     );
 }
 
@@ -204,6 +201,50 @@ fn a_newly_listed_market_records_and_replays() {
     );
 }
 
+/// Adding a market to the file subscribes it on the open connection. Binance
+/// answers the request before the market's first message.
+#[test]
+fn a_hot_added_market_records_on_the_open_connection() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let depth = json!({
+        "stream": "dogeusdt@depth20@100ms",
+        "data": {
+            "e": "depthUpdate", "E": now_ms, "T": now_ms, "s": "DOGEUSDT",
+            "U": 10, "u": 11, "pu": 9,
+            "b": [["0.2", "5"]], "a": [["0.2001", "6"]]
+        }
+    });
+    let messages = vec![json!({"result": null, "id": 1}), depth];
+    let usdm = runtime.block_on(scripted_socket(1, messages));
+    with_binance_vars(
+        &runtime,
+        "binance_hot_add",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", &usdm.url),
+        Some("perp"),
+        None,
+        &[("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("1"))],
+        |root| {
+            let (dir, connections) = (root.to_path_buf(), usdm.connections.clone());
+            runtime.spawn(async move {
+                while connections.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let both = entries(&[("perp", "BTCUSDT"), ("perp", "DOGEUSDT")]);
+                write_recorded_instruments(&dir, &both);
+            });
+            crate::test_env::assert_recorder_stops(
+                &runtime,
+                run_from_env,
+                "Binance usdm websocket closed by the venue",
+            );
+            let events = root.join("market_data/binance/usdm/events");
+            assert_eq!(segment_files(&events.join("DOGEUSDT")).len(), 1);
+        },
+    );
+}
+
 #[test]
 fn unlisted_repeated_and_other_category_entries_are_refused() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -263,17 +304,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         ("ws://unused", "ws://unused"),
         None,
         |_| {
-            let config = runtime.block_on(Config::from_env()).expect("startup");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let names: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.instrument_symbol.as_str())
                 .collect();
             assert_eq!(names, ["BTCUSDT", "BTCUSDTP"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -323,20 +363,7 @@ fn partial_depth_older_than_lookback_is_not_dropped() {
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let files = segment_files(&root.join("market_data/binance/usdm/events/DOGEUSDT"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let event_types = crate::test_env::segment_event_types(&files[0]);
             assert_eq!(
                 event_types,
                 vec!["Snapshot".to_string()],
@@ -358,15 +385,11 @@ fn a_silent_connection_ends_the_recorder() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &usdm.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("silent");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance usdm websocket silent for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance usdm websocket silent for",
+        ),
     );
 }
 
@@ -502,15 +525,11 @@ fn a_connection_that_only_pings_ends_the_recorder() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &usdm.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("no data");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance usdm websocket sent no data for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance usdm websocket sent no data for",
+        ),
     );
 }
 
