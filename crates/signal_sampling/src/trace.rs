@@ -190,6 +190,7 @@ impl HistoricalSignalTraceRun {
         let mut market_data =
             MarketDataEngine::from_signal_configs(&config.signals, instruments.clone(), registry)?;
         market_data.apply_feed_settings(&config.feed_settings);
+        market_data.check_book_reach()?;
         let replay = HistoricalReplayRun::new(
             HistoricalMarketDataReader::new(market_data_root)?
                 .with_feed_sources(feed_sources_from_settings(&config.feed_settings)),
@@ -633,6 +634,7 @@ fn trace_source_exchange(exchange: &SourceExchange) -> String {
     match exchange {
         SourceExchange::AftermathPerps => "AFPERPS".to_owned(),
         SourceExchange::Aster => "ASTER".to_owned(),
+        SourceExchange::Bulk => "BULK".to_owned(),
         SourceExchange::Atlas => "ATLAS".to_owned(),
         SourceExchange::Based => "BASED".to_owned(),
         SourceExchange::Binance => "BINANCE".to_owned(),
@@ -647,6 +649,7 @@ fn trace_source_exchange(exchange: &SourceExchange) -> String {
         SourceExchange::Kraken | SourceExchange::KrakenFutures => "KRAKEN".to_owned(),
         SourceExchange::Kucoin => "KUCOIN".to_owned(),
         SourceExchange::Ondo => "ONDO".to_owned(),
+        SourceExchange::Arcus => "ARCUS".to_owned(),
         SourceExchange::Bullet => "BULLET".to_owned(),
         SourceExchange::Gum => "GUM".to_owned(),
         SourceExchange::Kuru => "KURU1".to_owned(),

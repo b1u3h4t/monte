@@ -24,7 +24,7 @@ pub enum KeyUse {
     /// when they trade distinct `token_id`s (see validation). Heartbeats must
     /// stay on at most one of them.
     ClobOrders,
-    /// Signs for an off-chain or non-EVM venue (AftermathPerps, Atlas,
+    /// Signs for an off-chain or non-EVM venue (AftermathPerps, Arcus, Atlas,
     /// Extended, HelloTrade, Hyperliquid, Kalshi, Lighter, QFEX, Travix), whose signing
     /// nonces are not checked against the others; it shares its key with nothing.
     Unshared,

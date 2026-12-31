@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_env::{
-    assert_recorder_stops, replay_recent, run_until_done, scripted_socket, segment_definition,
-    segment_files, segment_rows, serve_json,
+    assert_recorder_stops, replay_recent, replayed_best_bid, run_until_done, scripted_socket,
+    segment_definition, segment_files, segment_rows, serve_json,
 };
 use std::path::Path;
 
@@ -1262,19 +1262,8 @@ fn a_trade_the_ticker_already_showed_leaves_the_book_alone() {
         |root| {
             assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
 
-            let instrument = monte_core::InstrumentId::from("LIGHTER.WEETHUSDC");
-            let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
-                &[],
-                vec![instrument.clone()],
-                &monte_signals::SignalRegistry::new(),
-            )
-            .unwrap();
-            let packets = replay_recent(&root.join("market_data"), "LIGHTER.WEETHUSDC").unwrap();
-            for update in packets.into_iter().flat_map(|packet| packet.into_updates()) {
-                engine.on_update(update);
-            }
-            let best_bid = engine.feeds[&instrument].best_bid().unwrap();
-            assert_eq!((best_bid.price, best_bid.quantity), (4012.5, 0.5));
+            let best_bid = replayed_best_bid(&root.join("market_data"), "LIGHTER.WEETHUSDC");
+            assert_eq!(best_bid, (4012.5, 0.5));
         },
     );
 }
@@ -1358,6 +1347,54 @@ fn ws_auth_token_sends_auth_frame_before_subscribing() {
             let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
             assert_eq!(files.len(), 1, "{files:?}");
             assert_eq!(segment_rows(&files[0]), 1);
+        },
+    );
+}
+
+/// Startup requests are paced through the same event loop that reads venue
+/// responses, so a rejection stops the queue before another request is sent.
+#[test]
+fn websocket_errors_interrupt_the_startup_request_queue() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (ws_url, server_handle) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            let first = next_json(&mut ws).await;
+            assert_eq!(first["type"], "subscribe");
+            assert_eq!(first["channel"], "order_book/4510");
+            ws.send(Message::Text(
+                json!({"type": "error", "message": "subscription rejected"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            match tokio::time::timeout(Duration::from_millis(15), ws.next()).await {
+                Err(_) | Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {}
+                other => panic!("recorder sent another startup request after an error: {other:?}"),
+            }
+        });
+        (format!("ws://{addr}"), handle)
+    });
+
+    with_recorder_env(
+        &runtime,
+        "lighter_ws_error_interrupts_startup",
+        &[4510],
+        &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
+        |_| {
+            let error = run_until_done(&runtime, run_from_env)
+                .expect_err("websocket error frame must fail");
+            assert!(
+                error.to_string().contains("Lighter websocket error"),
+                "{error:#}"
+            );
+            runtime.block_on(server_handle).unwrap();
         },
     );
 }
@@ -1553,4 +1590,209 @@ fn trade_messages_keep_wire_order_until_consumed_live_or_replayed() {
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].updates(), decoded.as_slice());
     });
+}
+
+/// A lost connection reconnects in process: an empty book reaches the archive
+/// and the live stream, no change applies before the new snapshot, and of the
+/// recent trades Lighter sends again on subscribing only the missed ones are
+/// recorded, liquidations included. The segment stays whole.
+#[test]
+fn a_lost_connection_reconnects_and_records_only_missed_trades() {
+    use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
+    use crate::test_env::{
+        Hangup, Pace, assert_gave_up, assert_idle_unhealthy, assert_live_replay_equivalence,
+        captured_envelopes, capturing_nats, frames, parity_signals, reconnect_books,
+        reconnecting_socket,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let book = |kind: &str, begin: i64, nonce: i64| {
+        json!({
+            "channel": "order_book:4510", "type": format!("{kind}/order_book"),
+            "timestamp": now_ms + nonce,
+            "order_book": {
+                "bids": [{"price": (4000 + nonce).to_string(), "size": "1"}],
+                "asks": [{"price": "5000", "size": "1"}],
+                "begin_nonce": begin, "nonce": nonce
+            }
+        })
+    };
+    // One venue time: replay orders a message's trades by ID, so the last one,
+    // whose time the live comparison reads, differs from the wire's.
+    let trades = |kind: &str, ids: &[i64], liquidations: &[i64]| {
+        let list = |ids: &[i64], kind: &str| -> Vec<JsonValue> {
+            ids.iter()
+                .map(|id| {
+                    json!({
+                        "trade_id": id, "tx_hash": "0xabc", "type": kind, "price": "4500",
+                        "size": "0.5", "is_maker_ask": true, "timestamp": now_ms
+                    })
+                })
+                .collect()
+        };
+        json!({
+            "channel": "trade:4510", "type": format!("{kind}/trade"),
+            "trades": list(ids, "trade"),
+            "liquidation_trades": list(liquidations, "liquidation")
+        })
+    };
+    let first = frames([
+        book("subscribed", 0, 10),
+        trades("subscribed", &[2, 1], &[]),
+        trades("update", &[4], &[3]),
+    ]);
+    // The update follows on from the lost book, so only clearing it keeps the
+    // change out.
+    let second = frames([
+        book("update", 10, 11),
+        book("subscribed", 0, 20),
+        trades("subscribed", &[6, 4, 2, 1], &[5, 3]),
+        trades("update", &[7], &[]),
+    ]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let socket = runtime.block_on(reconnecting_socket(3, Pace::Now, scripts));
+    let (nats_url, payloads) = capturing_nats();
+    let vars = [
+        ("LIGHTER_WS_URL", Some(socket.url.as_str())),
+        ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        (RECONNECT_LIMIT_ENV, Some("3")),
+    ];
+    with_recorder_env(&runtime, "lighter_reconnect", &[4510], &vars, |root| {
+        assert_gave_up(run_until_done(&runtime, run_from_env), &socket, 3, "failed to connect");
+        let dir = root.join("market_data/lighter/spot/events/WEETHUSDC");
+        let books: Vec<String> = reconnect_books(&dir)
+            .into_iter()
+            .filter(|row| !row.starts_with("Trade"))
+            .collect();
+        assert_eq!(
+            books,
+            ["Snapshot [4010.0]", "Snapshot []", "Snapshot [4020.0]", "Snapshot []"]
+        );
+        let ids: Vec<Value> = segment_files(&dir)
+            .iter()
+            .flat_map(|file| {
+                apache_avro::Reader::new(std::fs::File::open(file).unwrap())
+                    .unwrap()
+                    .flat_map(|row| trade_payload_fields(row.unwrap()))
+                    .filter_map(|(name, value)| (name == "tradeId").then_some(value))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let expected = ["2", "1", "4", "3", "6", "5", "7"].map(|id| Value::String(id.into()));
+        assert_eq!(ids, expected, "each trade once, the missed 5 and 6 included");
+
+        let instrument = monte_core::InstrumentId::from("LIGHTER.WEETHUSDC");
+        let replay = replay_recent(&root.join("market_data"), instrument.as_str()).unwrap();
+        let live = captured_envelopes(&payloads, instrument.as_str(), replay.len());
+        let signals = parity_signals(instrument.as_str());
+        assert_live_replay_equivalence(instrument, live, replay, &signals);
+    });
+
+    // An acknowledgement, a ping or an empty trade batch is not market data.
+    let mut control = frames([json!({"type": "connected"})]);
+    control.push(Message::Ping(Vec::new().into()));
+    let empty = frames([trades("update", &[], &[])]);
+    let idle = (3, Hangup::Away, "closed by the venue");
+    assert_idle_unhealthy(&runtime, idle, vec![control, empty], |url| {
+        let vars = [("LIGHTER_WS_URL", Some(url)), (RECONNECT_LIMIT_ENV, Some("1"))];
+        let mut ended = None;
+        with_recorder_env(&runtime, "lighter_idle", &[4510], &vars, |_| {
+            ended = Some(run_until_done(&runtime, run_from_env));
+        });
+        ended.unwrap()
+    });
+}
+
+/// Reconnects share one request allowance, and one refused as over the rate
+/// limit waits the limit out before the next.
+#[test]
+fn reconnects_keep_the_request_pace_and_wait_out_a_rate_limit() {
+    use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (url, server) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert_eq!(next_json(&mut ws).await["channel"], "order_book/91");
+                times.push(Instant::now());
+                ws.close(None).await.unwrap();
+            }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            let refusal = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(refusal.as_bytes()).await.unwrap();
+            drop(stream);
+            let refused = Instant::now();
+            let (stream, _) = listener.accept().await.unwrap();
+            let waited = refused.elapsed();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert_eq!(next_json(&mut ws).await["channel"], "order_book/91");
+            ws.close(None).await.unwrap();
+            (times, waited)
+        });
+        (url, server)
+    });
+    let vars = [
+        ("LIGHTER_WS_URL", Some(url.as_str())),
+        (RECONNECT_LIMIT_ENV, Some("4")),
+    ];
+    with_recorder_env(&runtime, "lighter_pace", &[91, 4510], &vars, |_| {
+        assert_recorder_stops(&runtime, run_from_env, "gave up after 4 reconnects");
+    });
+    let (times, waited) = runtime.block_on(server).unwrap();
+    // Two intervals, less scheduling slack. The backoffs alone are 30 ms.
+    let spread = times[2] - times[0];
+    assert!(spread >= WS_REQUEST_INTERVAL * 3 / 2, "{spread:?}");
+    // 500 ms in tests, less scheduling slack. The backoff alone is 80 ms.
+    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+}
+
+/// The first connection refused as over the rate limit exits, so the service
+/// manager waits the limit out.
+#[test]
+fn a_rate_limited_first_connection_exits() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (url, server) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            let refusal = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(refusal.as_bytes()).await.unwrap();
+        });
+        (url, server)
+    });
+    let vars = [("LIGHTER_WS_URL", Some(url.as_str()))];
+    with_recorder_env(&runtime, "lighter_first_429", &[91], &vars, |_| {
+        assert_recorder_stops(&runtime, run_from_env, "too many requests");
+    });
+    runtime.block_on(server).unwrap();
+}
+
+/// Paced subscriptions ask for every book and its trades before any ticker.
+#[test]
+fn books_and_trades_are_subscribed_before_tickers() {
+    let mut outbound = VecDeque::new();
+    App::queue_subscriptions(&mut outbound, &[91, 4510]);
+    let channels: Vec<String> = outbound
+        .iter()
+        .map(|request| {
+            let body: JsonValue = serde_json::from_str(request.message.to_text().unwrap()).unwrap();
+            body["channel"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        channels,
+        [
+            "order_book/91", "trade/91", "order_book/4510", "trade/4510", "ticker/91",
+            "ticker/4510",
+        ]
+    );
 }

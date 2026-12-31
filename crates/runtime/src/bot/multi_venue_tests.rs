@@ -544,36 +544,74 @@ fn hyperliquid_distinct_api_wallets_cannot_share_a_vault_balance() {
     assert!(!error.contains("nonce"), "{error}");
 }
 
-/// A Lighter API key is 40 bytes and has no Ethereum address. Beside another
-/// venue it starts, and two venues signing with one key are still refused.
+/// A Lighter API key, 32 bytes for ECDSA or 40 for Schnorr, is told apart by its
+/// account and index, not an Ethereum address. Beside another venue it starts,
+/// and two venues signing with one key are still refused.
 #[test]
 fn a_lighter_venue_runs_beside_another_but_not_on_the_same_api_key() {
     use serde_json::json;
-    // Names only this test reads.
-    unsafe {
-        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_EVM", format!("0x{:064x}", 7));
-        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_A", "07".repeat(40));
-        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_B", "07".repeat(40));
-    }
-    let lighter = |coin: &str, market_index: i64, env: &str| {
-        json!({"type": "Lighter", "instrument": format!("LIGHTER.{coin}USDCP"), "tick_size": 0.1,
-               "market_index": market_index, "account_index": 7, "api_key_index": 5,
-               "private_key_env": format!("MULTI_VENUE_LIGHTER_TEST_{env}")})
-    };
-    let json = two_venue_config_json()
-        .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_LIGHTER_TEST_EVM")
-        .replace(CRYSTAL, "LIGHTER.BTCUSDCP")
-        .replace(r#""modify""#, r#""cancel_and_submit""#);
-    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
-    config["venues"][1] = lighter("BTC", 1, "KEY_A");
-    refuse_shared_signers(&RuntimeConfig::from_json(&config.to_string()).unwrap()).unwrap();
+    for key_bytes in [32, 40] {
+        // Names only this test reads.
+        unsafe {
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_EVM", format!("0x{:064x}", 7));
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_A", "07".repeat(key_bytes));
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_B", "07".repeat(key_bytes));
+        }
+        let lighter = |coin: &str, market_index: i64, env: &str| {
+            json!({"type": "Lighter", "instrument": format!("LIGHTER.{coin}USDCP"), "tick_size": 0.1,
+                   "market_index": market_index, "account_index": 7, "api_key_index": 5,
+                   "private_key_env": format!("MULTI_VENUE_LIGHTER_TEST_{env}")})
+        };
+        let json = two_venue_config_json()
+            .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_LIGHTER_TEST_EVM")
+            .replace(CRYSTAL, "LIGHTER.BTCUSDCP")
+            .replace(r#""modify""#, r#""cancel_and_submit""#);
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"][1] = lighter("BTC", 1, "KEY_A");
+        refuse_shared_signers(&RuntimeConfig::from_json(&config.to_string()).unwrap()).unwrap();
 
-    let json = config.to_string().replace(KURU2, "LIGHTER.ETHUSDCP");
-    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
-    config["venues"][0] = lighter("ETH", 0, "KEY_B");
-    let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
-    let error = refuse_shared_signers(&config).unwrap_err().to_string();
-    assert!(error.contains("sign with the same key"), "{error}");
+        let json = config.to_string().replace(KURU2, "LIGHTER.ETHUSDCP");
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"][0] = lighter("ETH", 0, "KEY_B");
+        let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+        let error = refuse_shared_signers(&config).unwrap_err().to_string();
+        assert!(error.contains("sign with the same key"), "{error}");
+    }
+}
+
+/// An Arcus position and collateral belong to a wallet's subaccount, and one
+/// API key's timestamps may not repeat, so venues can share neither.
+#[test]
+fn arcus_venues_need_their_own_subaccount_and_api_key() {
+    use serde_json::json;
+    const OWNER: &str = "0x00000000000000000000000000000000000000aa";
+    // Names only this test reads.
+    for (n, key) in [("A", 1), ("B", 2), ("COPY_OF_A", 1)] {
+        unsafe { std::env::set_var(format!("MULTI_VENUE_ARCUS_{n}"), format!("{key:064x}")) };
+    }
+    let check = |keys: [&str; 2], indexes: [u8; 2]| {
+        let venue = |n: usize, coin: &str| {
+            json!({"type": "Arcus", "instrument": format!("ARCUS.{coin}USDGP"), "tick_size": 0.1,
+                   "market": format!("{coin}-USD"), "account_address": OWNER,
+                   "account_index": indexes[n],
+                   "private_key_env": format!("MULTI_VENUE_ARCUS_{}", keys[n])})
+        };
+        let json = two_venue_config_json()
+            .replace(KURU2, "ARCUS.ETHUSDGP")
+            .replace(CRYSTAL, "ARCUS.BTCUSDGP")
+            .replace(r#""modify""#, r#""cancel_and_submit""#);
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"] = json!([venue(0, "ETH"), venue(1, "BTC")]);
+        let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+        refuse_shared_signers(&config).map_err(|error| error.to_string())
+    };
+
+    check(["A", "B"], [0, 1]).unwrap();
+    let error = check(["A", "B"], [0, 0]).unwrap_err();
+    assert!(error.contains(&format!("arcus-{OWNER}-0")), "{error}");
+    assert!(error.contains("Arcus (account_address)"), "{error}");
+    let error = check(["A", "COPY_OF_A"], [0, 1]).unwrap_err();
+    assert!(error.contains("Arcus (MULTI_VENUE_ARCUS_COPY_OF_A)"), "{error}");
 }
 
 /// Two Bitget perpetuals of one strategy whose API keys trade `uids`, on a fake
@@ -777,6 +815,7 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
         base_decimals: 18,
         quote_decimals: 6,
         fee_pips: 500,
+        protocol_fee: 0,
         tick_spacing: 10,
         range_tick_spacings: 1,
         inverted: false,

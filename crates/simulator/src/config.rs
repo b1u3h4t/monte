@@ -1,30 +1,56 @@
-use monte_core::Timestamp;
 use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
+use monte_core::{InstrumentId, Timestamp};
+use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use std::{error::Error, fmt};
 
 const NS_PER_MS: Timestamp = 1_000_000;
 
-/// The default `level_cancel_ahead_exponent`: a cancel from the front tenth
-/// of a level is a hundredth of the cancels, from the front half a quarter.
-pub const DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT: f64 = 2.0;
+/// The default `cancel_ahead_exponent` of [`LevelQueueModel::Power`]: a cancel
+/// from the front tenth of a level is a hundredth of the cancels, from the
+/// front half a quarter.
+pub const DEFAULT_CANCEL_AHEAD_EXPONENT: f64 = 2.0;
 
-/// How a level (L2) venue splits an unexplained cancellation between real
-/// quantity ahead of and behind a simulated resting order.
+/// What a level (L2) venue, which shows only each level's total, is assumed to
+/// hold ahead of a simulated resting order: where the order joins, and how an
+/// unexplained cancellation splits between ahead of it and behind.
 ///
 /// See `docs/concepts/simulator-fill-model/level-venues.md`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LevelQueueModel {
-    /// Share ahead is `(ahead / level) ^ level_cancel_ahead_exponent`.
-    /// Default exponent `2` puts cancels disproportionately toward the back of
-    /// the queue; `1` spreads them evenly.
-    #[default]
-    Power,
+    /// Share ahead is `(ahead / level) ^ cancel_ahead_exponent`. Above 1,
+    /// cancels come more from the back of the queue; 1 spreads them evenly.
+    Power { cancel_ahead_exponent: f64 },
     /// Conservative allocation: cancels come strictly from behind first,
     /// advancing `ahead` only when the remaining displayed quantity drops
-    /// below it. Does not use `level_cancel_ahead_exponent`.
+    /// below it.
     RiskAverse,
+    /// PENDLELOB only: the order joins ahead of the quantity its level shows,
+    /// so no cancel can be ahead of it. The other models join behind. Pendle
+    /// publishes no rule for makers at one rate.
+    PendleFront,
 }
+
+impl LevelQueueModel {
+    /// Whether the model can be used for `instrument`. Other venues fill one
+    /// price in time order, so an order cannot join in front there.
+    pub fn supports(self, instrument: &InstrumentId) -> bool {
+        self != Self::PendleFront
+            || SourceExchange::from_instrument(instrument) == SourceExchange::PendleLob
+    }
+}
+
+impl Default for LevelQueueModel {
+    fn default() -> Self {
+        Self::Power {
+            cancel_ahead_exponent: DEFAULT_CANCEL_AHEAD_EXPONENT,
+        }
+    }
+}
+
+/// The highest annual taker fee rate Pendle sets on a limit order market, in
+/// bps: 5% a year (`LIMIT_MAX_LN_FEE_RATE_ROOT` in `PendleFeeSetter.sol`).
+pub const MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS: f64 = 500.0;
 
 /// The clock a simulator matches on. See "Venue Time" in
 /// `docs/concepts/execution-and-simulator-semantics.md`.
@@ -81,7 +107,8 @@ pub struct RequestLatency {
 }
 
 /// How long messages between the strategy and the venue take, and so which
-/// clock the simulator matches on.
+/// clock the simulator matches on. On venue time, a
+/// [`LatencyTrace`](crate::LatencyTrace) can replace the constants of any leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LatencyModel {
     /// Match on [`SimulatorClock::Receive`]. Each request takes a fixed time to
@@ -120,16 +147,20 @@ impl LatencyModel {
 pub struct OrderBookExchangeSimulatorConfig {
     pub kraken_futures: Option<KrakenFuturesRules>,
     pub latency_model: LatencyModel,
-    /// How a level venue splits unexplained cancellations between ahead and
-    /// behind a simulated resting order. Defaults to [`LevelQueueModel::Power`].
+    /// What a level venue is assumed to hold ahead of a simulated resting
+    /// order. A model that does not support the instrument is rejected.
     pub level_queue_model: LevelQueueModel,
-    /// On a level venue, the exponent `k` used by [`LevelQueueModel::Power`]
-    /// (`(ahead / level) ^ k`). 1 spreads cancels evenly through the queue;
-    /// above 1 puts them toward the back.
-    /// See `docs/concepts/simulator-fill-model/level-venues.md`.
-    pub level_cancel_ahead_exponent: f64,
+    /// On a plain level venue, whether a book message showing the other side at
+    /// or through a resting order of ours fills it before any trade reaches it.
+    /// True by default. False leaves the order waiting for a trade. CLMM pool orders
+    /// always fill from the pool's curve when a swap crosses them.
+    pub fill_on_book_cross: bool,
     /// The fees each fill pays.
     pub fees: FeeBps,
+    /// On `PENDLELOB`, the market's annual taker fee rate. It replaces the
+    /// taker side of `fees` with the contract's fee, which falls with the time
+    /// left. Setting this on any other venue is rejected.
+    pub taker_fee_per_year_bps: Option<f64>,
     /// Lighter tier. Defaults to Premium.
     /// Setting this on any other venue is rejected.
     pub lighter_account_type: Option<LighterAccountType>,
@@ -151,8 +182,8 @@ enum ConfigErrorKind {
         required_ms: u64,
         fill_delta_vs_md_ms: i64,
     },
-    LevelCancelAheadExponent(f64),
-    ExponentOnRiskAverseModel(f64),
+    CancelAheadExponent(f64),
+    TakerFeePerYear(f64),
     Fee {
         field: &'static str,
         bps: f64,
@@ -173,14 +204,15 @@ impl fmt::Display for OrderBookExchangeSimulatorConfigError {
                 "{field} must be at least {required_ms} when fill_delta_vs_md_ms is \
                  {fill_delta_vs_md_ms}; got {latency_ms}"
             ),
-            ConfigErrorKind::LevelCancelAheadExponent(exponent) => write!(
+            ConfigErrorKind::CancelAheadExponent(exponent) => write!(
                 f,
-                "level_cancel_ahead_exponent must be positive and finite; got {exponent}"
+                "level_queue_model.cancel_ahead_exponent must be positive and finite; got \
+                 {exponent}"
             ),
-            ConfigErrorKind::ExponentOnRiskAverseModel(exponent) => write!(
+            ConfigErrorKind::TakerFeePerYear(bps) => write!(
                 f,
-                "level_cancel_ahead_exponent cannot be customized when level_queue_model is \
-                 RiskAverse; got {exponent}"
+                "taker fee per year must be from 0 to {MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS} bps; \
+                 got {bps}"
             ),
             ConfigErrorKind::Fee { field, bps } => write!(
                 f,
@@ -208,9 +240,10 @@ impl OrderBookExchangeSimulatorConfig {
     pub fn with_latency_model(latency_model: LatencyModel) -> Self {
         Self {
             latency_model,
-            level_queue_model: LevelQueueModel::Power,
-            level_cancel_ahead_exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
+            level_queue_model: LevelQueueModel::default(),
+            fill_on_book_cross: true,
             fees: FeeBps::ZERO,
+            taker_fee_per_year_bps: None,
             split_maker_taker: false,
             lighter_account_type: None,
             kraken_futures: None,
@@ -237,8 +270,8 @@ impl OrderBookExchangeSimulatorConfig {
         self
     }
 
-    pub fn with_level_cancel_ahead_exponent(mut self, exponent: f64) -> Self {
-        self.level_cancel_ahead_exponent = exponent;
+    pub fn with_fill_on_book_cross(mut self, fill: bool) -> Self {
+        self.fill_on_book_cross = fill;
         self
     }
 
@@ -271,17 +304,13 @@ impl OrderBookExchangeSimulatorConfig {
                 kind: ConfigErrorKind::NotPremium,
             });
         }
-        let exponent = self.level_cancel_ahead_exponent;
-        if !(exponent.is_finite() && exponent > 0.0) {
-            return Err(OrderBookExchangeSimulatorConfigError {
-                kind: ConfigErrorKind::LevelCancelAheadExponent(exponent),
-            });
-        }
-        if self.level_queue_model == LevelQueueModel::RiskAverse
-            && exponent != DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT
+        if let LevelQueueModel::Power {
+            cancel_ahead_exponent: exponent,
+        } = self.level_queue_model
+            && !(exponent.is_finite() && exponent > 0.0)
         {
             return Err(OrderBookExchangeSimulatorConfigError {
-                kind: ConfigErrorKind::ExponentOnRiskAverseModel(exponent),
+                kind: ConfigErrorKind::CancelAheadExponent(exponent),
             });
         }
         for (field, bps) in [
@@ -293,6 +322,13 @@ impl OrderBookExchangeSimulatorConfig {
                     kind: ConfigErrorKind::Fee { field, bps },
                 });
             }
+        }
+        if let Some(bps) = self.taker_fee_per_year_bps
+            && !(0.0..=MAX_PENDLE_TAKER_FEE_PER_YEAR_BPS).contains(&bps)
+        {
+            return Err(OrderBookExchangeSimulatorConfigError {
+                kind: ConfigErrorKind::TakerFeePerYear(bps),
+            });
         }
         let Some(required_ms) = self.negative_fill_delta_ms() else {
             return Ok(());
@@ -349,11 +385,6 @@ impl OrderBookExchangeSimulatorConfig {
             .request()
             .cancel_ms
             .saturating_mul(NS_PER_MS)
-    }
-
-    pub(crate) fn modify_latency_ns(self, post_only: bool) -> Timestamp {
-        self.submit_latency_ns(post_only)
-            .max(self.cancel_latency_ns())
     }
 
     fn fill_delta_vs_md_ms(self) -> i64 {

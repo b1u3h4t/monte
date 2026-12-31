@@ -3,18 +3,21 @@
 - **Queue position is an estimate.** A level venue never says which order
   left a level, so a simulated order keeps the real quantity ahead of it
   instead of a place behind a named order. It joins behind the level's whole
-  quantity.
+  quantity, except on Pendle's limit order book with
+  [`PendleFrontQueue`](#pendle-lob-apy-keyed-levels).
 - **A trade at its price takes the quantity ahead first;** only the part past
   it fills the order.
 - **A drop no trade explains is a cancel,** split between ahead of and behind
-  our order according to `level_queue_model` (default `"power"` with share
-  ahead `(ahead / level) ^ level_cancel_ahead_exponent`, default exponent 2;
-  or `"risk_averse"`). A drop the size of an order that joined behind ours is
+  our order according to `level_queue_model`: `PowerQueue` (default), whose
+  share ahead is `(ahead / level) ^ cancel_ahead_exponent`, or
+  `RiskAverseQueue`. A drop the size of an order that joined behind ours is
   that order leaving again, from behind.
 - **A book message showing the other side through a resting order of ours
   fills it,** at its own price, from only what those levels hold. A crossed
   book message fills nothing, and on Lighter neither does one crossing an
   order whose cancel or modify is already in flight.
+  [`fill_on_book_cross=False`](#turning-book-cross-fills-off) turns these
+  fills off.
 - **The book can lead its trades** on ATLAS, Coinbase, Extended, Gate,
   Hyperliquid spot and perpetuals, Kraken Futures, KuCoin futures, Polymarket
   and Upbit. If a delayed trade explains a drop within the venue's book
@@ -35,6 +38,7 @@ trade-through rules. Each venue's measurements:
 - [Book messages that cross our orders](#book-messages-that-cross-our-orders)
 - [Crossing and post-only](#crossing-and-post-only)
 - [Trades and the levels they took](#trades-and-the-levels-they-took)
+- [Off-book trades](#off-book-trades)
 - [Books That Lead Their Trades](#books-that-lead-their-trades)
 - [Pendle LOB (APY-Keyed Levels)](#pendle-lob-apy-keyed-levels)
 
@@ -54,7 +58,7 @@ between images on spot and perpetual markets.
 | Kind | Venues | Each book message |
 | --- | --- | --- |
 | Images | Based (partial depth), Binance (20-level partial stream), HelloTrade, Hyperliquid, PENDLELOB (APY-keyed), QFEX, Upbit | Every level the venue shows |
-| Changes | ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bybit, CDC, Coinbase, Extended, Gate, Hyperliquid (spot and perpetual BBO), Kalshi, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Based, Binance, Bitget, Bybit, CDC, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also send an image every minute. |
+| Changes | Arcus, ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bullet, Bybit, CDC, Coinbase, Extended, Gate, Hyperliquid (spot and perpetual BBO), Kalshi, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Bullet also sends a full snapshot on the first change ≥ 8 s after the previous snapshot; Based, Binance, Bitget, Bullet, Bybit, CDC, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also write a recorder image every minute. |
 
 Binance's recorder has used the diff-depth stream since 2026-10-28; older
 recordings are images. The simulator reads a Binance feed as images until its
@@ -72,6 +76,25 @@ Orders that remain open rejoin behind the visible quantity when the next
 nonempty snapshot arrives. On feeds that can seed from level changes, each
 side can also recover once a change restores resting liquidity on that side.
 Until then, trades against the missing side cannot fill orders.
+
+A recorder can also recover trades it missed while disconnected, as Lighter's
+and Extended's do. For example, the book is lost at 12:00:00 and its new snapshot arrives at
+12:00:50, followed by a trade from 12:00:25. An order sent at 12:00:51 did not
+exist when that trade happened, and the new snapshot already shows the book
+after it. So once a side recovers, the simulator ignores trades against it whose
+venue time is before the recorder received the update that restored it. This
+holds on receive time and on [venue time](../execution-and-simulator-semantics.md#venue-time).
+Signals still see these trades when they arrive, as they do live. A trade with no
+venue time is never ignored. The rule can also skip a genuine trade from about
+the moment of recovery: one still on its way from the venue, or one from a venue
+whose clock runs behind or counts whole seconds.
+
+Trades missed during the loss fill no order, not even one that was already
+resting when they happened and would have filled at the venue. The same goes for
+missed trades that arrive before the new book. Leaving out such fills can
+make PnL look better than it would have been, because a price that moves through
+a resting order usually costs it money. It should be rare: a Quoter cancels its
+orders once its valuation is invalid.
 
 ## Queue estimate
 
@@ -93,6 +116,9 @@ How they move:
   [Trade-throughs](README.md#trade-throughs)). It also leaves nothing ahead of
   them: the taker took what rested at those prices on the way, whether or not
   it had quantity left to fill ours.
+- **Trade the visible book never showed:** changes neither number and fills
+  nothing, except for orders priced better than a Retail Price Improvement
+  (RPI) trade; see [Off-book trades](#off-book-trades).
 - **Book message, level dropped:** the part trades since the last message do
   not explain was canceled; see [Cancels](#cancels).
 - **Book message, level rose:** orders joined behind ours.
@@ -102,17 +128,28 @@ How they move:
 ## Cancels
 
 The share of an unexplained cancel allocated ahead of our order is selected by
-`level_queue_model` (default `"power"`):
+`level_queue_model`:
 
-- **`"power"` (default):** `(ahead / level) ^ k`, with `k` the simulator's
-  `level_cancel_ahead_exponent` (default 2). Above 1, cancels come more from
+```python
+SimulatorConfig(
+    "BYBIT.BTCUSDTP",
+    latency_model,
+    level_queue_model=PowerQueue(cancel_ahead_exponent=1.5),
+)
+```
+
+- **`PowerQueue` (default; `"power"` in JSON):** `(ahead / level) ^ k`, with
+  `k` its `cancel_ahead_exponent` (default 2). Above 1, cancels come more from
   the back, because front-of-queue orders hold valuable fill priority and are
   canceled less often than newer orders near the back. With the default, a
   tenth of the level ahead takes a hundredth of a cancel, and half of it a
   quarter. `k = 1` spreads cancels evenly.
-- **`"risk_averse"`:** conservative allocation (`share = 0`). Cancels come
-  strictly from behind first; `ahead` shrinks only when the remaining displayed
-  quantity drops below `ahead`. Does not accept `level_cancel_ahead_exponent`.
+- **`RiskAverseQueue` (`"risk_averse"` in JSON):** conservative allocation
+  (`share = 0`). Cancels come strictly from behind first; `ahead` shrinks only
+  when the remaining displayed quantity drops below `ahead`. It has no
+  parameters.
+- **`PendleFrontQueue`** is for Pendle limit orders only and leaves nothing
+  ahead to cancel: see [Pendle LOB](#pendle-lob-apy-keyed-levels).
 - **Bounded by the queue:** for every model, the quantity canceled ahead is
   clamped to `[max(0, canceled - behind), min(canceled, ahead)]`: no more than
   was ahead, and at least whatever exceeded the quantity behind. A cancel with
@@ -190,6 +227,40 @@ prints for it, since the venue had no order of ours to trade with.
   two makers. Their orders can rest crossed until a taker comes, and only its
   print fills one.
 
+### Turning book cross fills off
+
+These fills assume that the order on the other side would have traded with
+ours. Had it been post-only, the venue would have refused it. Public data does
+not say which orders are post-only, so check how much of a result depends on
+the assumption:
+
+- `instr_stats.<instrument>` in every summary reports `num_book_cross_fills`
+  and `book_cross_volume` beside `num_fills` and `volume`. They count fills made
+  before any trade reached the order. On venues whose
+  [book can lead its trades](#books-that-lead-their-trades), the trade behind
+  the move may print moments later, so they are an upper bound on the fills no
+  trade explains.
+- `fill_on_book_cross=False` turns the fills off. Orders then wait for a trade:
+
+```python
+from dataclasses import replace
+
+from monte.strategy import ConstantReceive, SimulatorConfig
+
+default = SimulatorConfig(
+    "BULLET.SOLUSDCP",
+    ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=50, cancel_ms=50),
+)
+trades_only = replace(default, fill_on_book_cross=False)
+```
+
+Run both when the share is large. With the fills off, a result is optimistic
+where some of those orders would have traded: our order stays at a price the
+market has left, and only a trade can fill it. The switch applies to plain
+level books; on CLMM pools, resting range orders still fill from the pool's
+curve when a swap crosses them. For how far apart the two can be, see
+[Bullet](level-venue-measurements.md#bullet).
+
 ## Crossing and post-only
 
 - **An order crossing the levels** takes the best levels first, at their
@@ -217,6 +288,45 @@ a venue that sends changes, the next change to that level.
   1 s, the simulator assumes the book had already shown it and restores the
   level to its last shown quantity. Changes follow their trades within 150 ms
   on Bybit, OKX, and Lighter, 4 ms on Kraken spot, and 600 ms on Coinbase.
+- **On Bullet, an update can include a trade without naming its level.** Say a
+  trade takes all 10 units at 100 and another maker adds 10 back before the
+  next 100 ms update. The level's net change is zero, so the update leaves it
+  out. The simulator therefore compares Bullet's chain times: an update at or
+  after the trade's time ends the deduction at every level, named or not, and a
+  new order of ours joins behind the 10. An update from before the trade can
+  arrive after it, and leaves the deduction in place. Full snapshots follow the
+  same rule. The recorder's own one-minute images only repeat the book it
+  holds, so they leave every deduction in place. The recorder writes no
+  row for an update with no changes at all, so the level then waits for the
+  next update that has some, or for the 1 s limit.
+
+## Off-book trades
+
+Some trades fill orders the recorded book never showed. When the venue flags
+them, the simulator leaves the visible levels alone. Whether such a trade can
+fill our order, or move it up its queue, depends on its kind:
+
+- **Retail Price Improvement (RPI) trades on Binance, Bitget, Bybit, KuCoin and
+  OKX** fill our orders priced better than the trade, at our own prices, best price
+  first and up to the trade's quantity. An RPI order is a market maker's quote that mainly
+  retail traders can take. That taker could have taken our order too, and the
+  venue would have matched our better price first. The trade also leaves
+  nothing ahead of those orders, as any trade priced through them does.
+- **An RPI trade at exactly our price** does not fill us or move our queue.
+  [KuCoin](https://www.kucoin.com/support/48142946141511) and
+  [OKX](https://www.okx.com/help/okx-retail-price-improvement-program-rpi) put
+  ordinary orders ahead of RPI orders at the same price, so this can miss fills.
+- **Block trades on Bybit and Kalshi** fill nothing and move no queue. Two parties negotiated
+  them away from the book, so our order could not have taken part.
+
+For example, the best bid is 99 and we bid 100. A retail trader sells 3 units to
+an RPI bid at 99.5. With our bid in the real market, those units would have
+come to us at 100, so the simulator fills up to 3 units of it.
+
+Recordings made before the venue's flag was archived treat these trades as
+ordinary ones. So do [Tardis backfills](../../venues/market-data/tardis.md#trades-and-book-alignment)
+and [Gate](../../venues/market-data/gate.md#trades-and-book-alignment), which
+has RPI trades but does not flag them.
 
 ## Books That Lead Their Trades
 
@@ -365,11 +475,28 @@ to the shared level-image queue engine:
 - **Trade pricing and priority:** Replay schedules trades on receive time. The simulator uses the recorded block time to recover trade APY, falling back to receive time for older rows. Within a bucket, it projects resting limits to the trade clock. A print belongs to the level nearest its price once both are at the same time, allowing for the contract's rounding to a token unit on small trades. A level smaller than the print gets no wider margin than the print itself. Only marketable orders fill, best price first and FIFO at equal prices.
 - **Queue depth and refreshes:** Each snapshot replaces the full book, including
   omitted levels beyond the deepest displayed price. Orders join behind public
-  quantity at their exact price. A print clears better depth and consumes up to
-  its size at the printed price. A print outside an order’s limit leaves its
-  queue unchanged. When the pricing clock changes, the simulator matches
+  quantity at their exact price, or ahead of it as the next item describes. A
+  print clears better depth and consumes up to its size at the printed price. A
+  print outside an order’s limit leaves its queue unchanged. When the pricing
+  clock changes, the simulator matches
   unchanged and projected prices first. If the remaining slice counts agree
   within a bucket, it pairs them in price order to allow for clock uncertainty.
+- **Place at one rate:** Pendle's contract fills whatever orders the taker
+  passes, and Pendle publishes no rule for how its API picks between makers at
+  the same rate. `level_queue_model` sets where our order joins: behind all the
+  quantity its level shows with `PowerQueue` (the default) or `RiskAverseQueue`,
+  or in front of it with `PendleFrontQueue` (`"pendle_front"` in JSON). In
+  front, no cancel is ahead of our order, so there is nothing to split. Run
+  `PowerQueue` and `PendleFrontQueue` to see how much the result depends on that
+  place. The two runs are not strict bounds. Pendle shows one level per `0.001%`
+  of APY, which can average makers at slightly different rates, and the
+  simulator compares our rate with that average. An order in the same step at a
+  slightly different rate can fill the same in both runs, even though its real
+  place is unknown. Levels at better rates outside that step and our own older
+  orders go first either way. When no makers quote round APYs, the simulator
+  cannot tell when Pendle priced the book. It can then take a trade at our level
+  as worse than our limit and miss the fill, most often for `PT` bids and `YT`
+  asks. `PendleFrontQueue` shows this more, so it can understate fills there.
 - **Monotonic canonical key:** the bucket maps to `1 / (1 + apy_q)` on `PT`
   and `apy_q / (1 + apy_q)` on `YT`, strictly preserving price ordering in
   `(0, 1)` on both sides while keeping `LevelBook` invariant across clock
@@ -388,7 +515,8 @@ to the shared level-image queue engine:
   parsed from the instrument ID), snapshots, trades, and pending submissions or
   replacements invalidate the book and clear simulated liquidity even without a
   new snapshot arriving.
-- **Fees and clock:** `default_fee_bps` returns `None` because Pendle's taker
-  fee scales with implied rate and time to maturity, so `fees_bps` must be set
-  explicitly (typically `maker: 0`). Simulation runs on receive time only
+- **Fees and clock:** makers pay nothing. Set `fees_bps` to the market's annual
+  taker rate (`taker_per_year`), which the simulator scales by the time left
+  (see [Pendle LOB](../../venues/market-data/pendle-lob.md#simulation)).
+  Simulation runs on receive time only
   (`supports_venue_time` is `false`).

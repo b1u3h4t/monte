@@ -426,10 +426,21 @@ impl LighterOrders {
     pub(crate) fn nonce_unknown(&self, key: usize) -> bool {
         self.keys[key].next_nonce.is_none()
     }
+    /// Whether queued requests are waiting for `key`'s nonce to be read again.
     pub(crate) fn refresh_needed(&self, key: usize) -> bool {
         self.nonce_unknown(key)
             && self.has_queued_for(key)
             && self.flight_count(key) == 0
+    }
+    /// Whether to read `key`'s nonce before anything is queued, so the next
+    /// order does not wait for it. Not while a transaction sent on the key has
+    /// yet to execute, including a recovery cancel: it may still use its
+    /// nonce or be dropped.
+    pub(crate) fn early_refresh_needed(&self, key: usize) -> bool {
+        self.nonce_unknown(key)
+            && self.flight_count(key) == 0
+            && !self.executing.values().any(|(sent_on, _)| *sent_on == key)
+            && !self.sweep_pending(key)
     }
     /// Queue `request`, or say why it cannot be sent.
     pub(crate) fn submit(
@@ -1027,9 +1038,24 @@ impl LighterOrders {
                     None
                 };
                 let reason = refusal_reason(code, &message);
+                // One bad placement refuses the whole batch, so a cancel sent
+                // with it is not at fault and has to go again on its own.
+                let rolled_back = !matches!(
+                    reason,
+                    RejectReason::NotSent(_) | RejectReason::RateLimited(_)
+                ) && batch
+                    .entries
+                    .iter()
+                    .any(|(_, entry)| matches!(entry, Some(Carried::Place(_))));
                 for (_, entry) in batch.entries {
                     if let Some(entry) = entry {
-                        self.refuse(entry, reason.clone(), now, &mut events);
+                        let reason = match &entry {
+                            Carried::Cancel(_) | Carried::CancelAll(_) if rolled_back => {
+                                RejectReason::BatchRolledBack
+                            }
+                            _ => reason.clone(),
+                        };
+                        self.refuse(entry, reason, now, &mut events);
                     }
                 }
             }

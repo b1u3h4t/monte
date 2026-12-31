@@ -21,7 +21,7 @@ mod source_exchange;
 mod stale_orders;
 pub use aftermath_perps::*;
 pub use book_orders::BookOrders;
-pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
+pub use curve::{BookCurves, ClmmGrid, CurveRange, CurveTable, LevelCurve};
 pub use market_data::*;
 pub use scalars::{FeedScalarUpdate, FeedScalars, ScalarUpdate};
 pub use source_exchange::SourceExchange;
@@ -1245,8 +1245,15 @@ impl Feed {
     /// seen) seed once at least one finite scalar update has arrived; a leading
     /// `None` invalidation never seeds the feed.
     pub fn is_valid(&self) -> bool {
+        self.is_valid_for(self.seed_on_scalar)
+    }
+
+    /// [`Self::is_valid`] for a reader that lets a scalar seed the feed or
+    /// not, whatever the feed's own `seed_on_scalar` says. Strategies sharing
+    /// a feed can differ on it: only one of them may read the feed's book.
+    pub fn is_valid_for(&self, seed_on_scalar: bool) -> bool {
         self.valid
-            || (self.seed_on_scalar
+            || (seed_on_scalar
                 && !self.seen_book_snapshot
                 && self.level_updates == 0
                 && self.seen_finite_scalar)
@@ -1702,6 +1709,10 @@ pub struct FeedTradeUpdate<'a> {
     /// Quantity the feed already removed at the trade's price, on a venue
     /// whose trades lead its book. Zero when the trade left that level alone.
     pub book_reduction: f64,
+    /// False for an off-book trade, such as one that filled a Retail Price
+    /// Improvement order. No visible level shrinks because of it, so a signal
+    /// must not match it to a book reduction.
+    pub book_trade: bool,
 }
 
 impl<'a> FeedTradeUpdate<'a> {
@@ -1710,6 +1721,7 @@ impl<'a> FeedTradeUpdate<'a> {
             feed,
             update,
             book_reduction: 0.0,
+            book_trade: true,
         }
     }
 }

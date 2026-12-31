@@ -39,6 +39,16 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
     match venue {
         // Market data only. No execution model or assumed fee tier.
         aster::VENUE => None,
+        // Arcus tier 0 on crypto markets (GET /v1/markets baseMakerFeePpm and
+        // baseTakerFeePpm), 2026-12-28. Its equity, commodity and index markets
+        // charge 0 / 2.25 bps: give those in the simulation spec.
+        crate::arcus::VENUE => bps(1.5, 4.5),
+        // BULK Growth Mode base tier (docs.bulk.trade/bulk-exchange/fees and
+        // GET /api/v1/feeState, 2026-12-26): 0 bps maker everywhere; 3.5 bps
+        // taker on crypto perps (stocks, ETFs, indices, and commodities pay
+        // 1.5 bps taker — specify in simulation spec). Volume-based maker
+        // rebates are omitted from defaults.
+        crate::bulk::VENUE => bps(0.0, 3.5),
         // docs.based.trade/concepts/fees (U0 base tier, 2026-12): 1.5 bps maker / 4.5 bps taker
         // on perpetuals (matches GET /fapi/v1/commissionRate). Spot is not yet live on Based API.
         based::VENUE if perp => bps(1.5, 4.5),
@@ -155,8 +165,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // additional flat bps fee is charged on top.
         crate::pendle::definition::VENUE => bps(0.0, 0.0),
         // Pendle Limit Order Book maker fees are 0, while taker fees scale with
-        // time to expiry and implied rate on `PendleLimitRouter`, so there is
-        // no static flat bps default.
+        // time to expiry and a rate `PendleLimitRouter` sets per market, so
+        // there is no default. A simulation gives `taker_per_year`.
         crate::pendle_lob::VENUE => None,
         _ => None,
     }
@@ -170,7 +180,9 @@ fn clmm_pool_fees(symbol: &str) -> Option<FeeBps> {
         return None;
     }
     let fee_bps = f64::from(pips) / 100.0;
-    FeeBps::new(-fee_bps, fee_bps).ok()
+    FeeBps::new(-fee_bps, fee_bps)
+        .ok()
+        .map(FeeBps::with_pool_input_fee)
 }
 
 /// Tier 0 (hyperliquid.gitbook.io/hyperliquid-docs/trading/fees), 2026-11.
@@ -203,6 +215,7 @@ mod tests {
     #[test]
     fn spot_and_perps_pay_their_own_venue_s_fees() {
         for (instrument, expected) in [
+            ("ARCUS.BTCUSDGP", (1.5, 4.5)),
             ("ATLAS.BTCUSDTP", (1.5, 4.5)),
             ("ATLAS.ZROUSDT", (4.0, 7.0)),
             ("BASED.BTCUSDTP", (1.5, 4.5)),
@@ -212,6 +225,7 @@ mod tests {
             ("BITGET.BTCUSDT", (10.0, 10.0)),
             ("BITGET.BTCUSDTP", (2.0, 6.0)),
             ("BULLET.BTCUSDCP", (0.0, 0.0)),
+            ("BULK.BTCUSDCP", (0.0, 3.5)),
             ("BYBIT.BTCUSDT", (10.0, 10.0)),
             ("CDC.BTCUSD", (25.0, 50.0)),
             ("CDC.BTCUSDP", (2.0, 4.0)),

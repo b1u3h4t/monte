@@ -54,6 +54,11 @@ DEFAULT_UPLOAD_STATUSES = ("closed_local", "upload_pending", "uploading")
 DEFAULT_UPLOAD_BATCH_SIZE = 500
 DEFAULT_UPLOAD_CONCURRENCY = 16
 DEFAULT_UPLOAD_STATE_FLUSH_INTERVAL = 64
+# A copy that never ends would hold up every other upload, and rclone's own
+# limits have missed one that retried for half an hour. Large segments get
+# longer, at a rate far below any working link's.
+MIN_COPY_TIMEOUT_SECONDS = 600
+MIN_COPY_BYTES_PER_SECOND = 100_000
 
 
 @dataclass(frozen=True)
@@ -291,6 +296,8 @@ class DatabaseUploadPlan:
 @dataclass(frozen=True)
 class ManifestUploadPlan:
     actions: tuple[SyncAction, ...]
+    catalog_root: str
+    remote_root: str
 
     def to_dict(self) -> JsonObject:
         return {"actions": [action.to_dict() for action in self.actions]}
@@ -383,6 +390,18 @@ def build_upload_plan(
     )
 
 
+def _copy_segment(
+    action: SyncAction, *, rclone_bin: str, runner: Runner | None
+) -> subprocess.CompletedProcess[str]:
+    argv = [rclone_bin, "copyto", action.local_path, action.remote_path]
+    if runner is not None:
+        return runner(argv)
+    timeout = max(
+        MIN_COPY_TIMEOUT_SECONDS, (action.byte_size or 0) / MIN_COPY_BYTES_PER_SECOND
+    )
+    return _run_checked(argv, timeout=timeout)
+
+
 def execute_upload_plan(
     plan: UploadPlan,
     *,
@@ -404,6 +423,7 @@ def execute_upload_plan(
     """
     if flush_interval < 1:
         raise ValueError("flush_interval must be >= 1")
+    copy_runner = runner
     runner = runner or _run_checked
     results: list[subprocess.CompletedProcess[str]] = []
     dirty_since_flush = 0
@@ -415,7 +435,7 @@ def execute_upload_plan(
             for action in plan.actions:
                 if action.kind == "upload_segment":
                     results.append(
-                        runner([rclone_bin, "copyto", action.local_path, action.remote_path])
+                        _copy_segment(action, rclone_bin=rclone_bin, runner=copy_runner)
                     )
                     if upload_state is not None:
                         upload_state.mark_uploaded(action)
@@ -579,14 +599,14 @@ def execute_database_upload_plan(
     """Upload `plan` a batch at a time: mark the batch uploading, copy its files
     in parallel, then mark the files that copied as uploaded.
 
-    Every failed copy in a batch is reported and the first is raised, after the
-    rest of the batch is recorded; the failed rows stay `uploading`, which the
-    next run selects again. A row whose segment was replaced meanwhile has
-    another hash, keeps its status, and is uploaded by the next run.
+    Every failed copy in a batch, including one that ran out of time, is reported
+    and the first is raised, after the rest of the batch is recorded; the failed
+    rows stay `uploading`, which the next run selects again. A row whose segment
+    was replaced meanwhile has another hash, keeps its status, and is uploaded
+    by the next run.
     """
     if batch_size < 1 or concurrency < 1:
         raise ValueError("batch_size and concurrency must be positive")
-    runner = runner or _run_checked
     db_runner = db_runner or _run_db_checked
     env = psql_env(database_url)
 
@@ -611,7 +631,7 @@ def execute_database_upload_plan(
                 segments.append((action.object_key, action.sha256))
             set_status(segments, "uploading")
             futures = [
-                pool.submit(runner, [rclone_bin, "copyto", action.local_path, action.remote_path])
+                pool.submit(_copy_segment, action, rclone_bin=rclone_bin, runner=runner)
                 for action in batch
             ]
             uploaded: list[tuple[str, str]] = []
@@ -648,7 +668,11 @@ def build_manifest_upload_plan(
         )
         for path in sorted(catalog_root.rglob("manifest.json"))
     ]
-    return ManifestUploadPlan(actions=tuple(actions))
+    return ManifestUploadPlan(
+        actions=tuple(actions),
+        catalog_root=str(catalog_root),
+        remote_root=store.remote_path(store.catalog_prefix),
+    )
 
 
 def execute_manifest_upload_plan(
@@ -656,12 +680,29 @@ def execute_manifest_upload_plan(
     *,
     rclone_bin: str = "rclone",
     runner: Runner | None = None,
-) -> list[subprocess.CompletedProcess[str]]:
+) -> None:
+    """Upload the manifests that differ from the remote ones.
+
+    A catalog holds every past day, so one rclone lists the remote catalog and
+    compares checksums instead of copying each manifest again.
+    """
+    if not plan.actions:
+        return
     runner = runner or _run_checked
-    return [
-        runner([rclone_bin, "copyto", action.local_path, action.remote_path])
-        for action in plan.actions
-    ]
+    runner(
+        [
+            rclone_bin,
+            "copy",
+            "--checksum",
+            "--fast-list",
+            "--transfers",
+            "16",
+            "--include",
+            "manifest.json",
+            plan.catalog_root,
+            plan.remote_root,
+        ]
+    )
 
 
 def query_database_upload_rows(
@@ -993,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.execute:
             execute_manifest_upload_plan(plan, rclone_bin=args.rclone_bin)
-            print(json.dumps({"completed_actions": len(plan.actions)}, indent=2))
+            print(json.dumps({"checked_manifests": len(plan.actions)}, indent=2))
         else:
             print(json.dumps(plan.to_dict(), indent=2))
         return 0
@@ -1104,7 +1145,7 @@ def _arg_parser() -> argparse.ArgumentParser:
 
     upload_manifests = subparsers.add_parser(
         "upload-manifests",
-        help="upload local manifest files without uploading segment files",
+        help="upload new and changed manifests without uploading segment files",
     )
     _add_common_storage_args(upload_manifests)
     upload_manifests.add_argument("--catalog-root", required=True)

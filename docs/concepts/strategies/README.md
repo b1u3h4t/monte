@@ -183,6 +183,8 @@ Set in [`pnl_monitor_params`](config.md#actor-signal-and-pnl-monitor-configs):
 - Require `0 <= drawdown_reduce <= drawdown_shutdown`.
 - A zero threshold disables that threshold; both zero disables drawdown
   controls. Set explicit thresholds for production.
+- A simulation can [ignore both](../../core-workflow/build-a-strategy.md#compare-strategies-without-drawdown-limits)
+  to compare Strategies over a whole replay.
 
 ## Strategy State Machine
 
@@ -215,6 +217,10 @@ Transitions:
     removes it.
   - Its orders have all ended, cancels and IOCs included, so a late fill
     cannot move a strategy in `Stopped` mode off flat.
+  - A venue can still void an earlier trade, which reopens the position it
+    closed. The Strategy then returns to `ReducePosition` to close it again,
+    but only if being flat is why it is in `Stopped`: a stop by an operator,
+    drawdown, or shutdown stands.
   - This includes entering `ReducePosition` while already flat, by drawdown
     or by an operator. The paused and outside-trading-hours modes wait until
     they return to `ReducePosition`.

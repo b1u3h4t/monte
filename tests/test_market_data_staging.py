@@ -71,7 +71,7 @@ class DatasetStagingTests(unittest.TestCase):
         root = Path(self.remote)
         build_catalog(market_data_root=root / store.data_prefix, catalog_root=root / store.catalog_prefix)
 
-    def rclone(self, args):
+    def rclone(self, args, timeout=None):
         self.calls.append(args)
         cmd = args[1]
         if cmd == "cat":
@@ -116,7 +116,7 @@ class DatasetStagingTests(unittest.TestCase):
         self.assertTrue(list(view.rglob("*.avro")))
         issues = []
         if name == self.name and not alt:
-            issues = [dict(kind="invalid_book", start_ns=self.a, end_ns=self.mid)]
+            issues = [dict(kind="stale_book_packet", start_ns=self.a, end_ns=self.mid)]
         return dict(moves=[], issues=issues, spans=[dict(source="primary", start_ns=self.a, end_ns=self.b)], changes=10)
 
     def stage(self, publish=True):

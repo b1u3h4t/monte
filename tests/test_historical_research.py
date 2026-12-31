@@ -618,7 +618,7 @@ class HistoricalResearchTests(unittest.TestCase):
                     shard_name = Path(argv[-1]).name
                     rows_by_shard = {
                         "shard-0000.csv": "timestamp,mid\n0,10\n3000000000,13\n4000000000,14\n",
-                        "shard-0001.csv": "timestamp,mid\n3999999999,23\n4000000000,24\n7000000000,27\n8000000000,28\n",
+                        "shard-0001.csv": "timestamp,mid\n4000000000,24\n7000000000,27\n8000000000,28\n",
                         "shard-0002.csv": "timestamp,mid\n8000000000,38\n9000000000,39\n10000000000,40\n",
                     }
                     Path(argv[-1]).write_text(rows_by_shard[shard_name], encoding="utf-8")
@@ -663,13 +663,13 @@ class HistoricalResearchTests(unittest.TestCase):
                     (
                         "coinbase_demo_shard_0001",
                         2_000_000_000,
-                        3_999_999_999,
+                        4_000_000_000,
                         9_000_000_000,
                     ),
                     (
                         "coinbase_demo_shard_0002",
                         6_000_000_000,
-                        7_999_999_999,
+                        8_000_000_000,
                         10_000_000_000,
                     ),
                 ],
@@ -1010,14 +1010,22 @@ class HistoricalResearchTests(unittest.TestCase):
                     uploaded_files[local_path.name] = json.loads(
                         local_path.read_text(encoding="utf-8")
                     )
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                stderr = ""
+                if "summary.json" in argv[-1] and argv[0] == "ssh":
+                    stderr = "Compiling monte\nMONTE_SIM_WARNING: no recorded tick\n"
+                return subprocess.CompletedProcess(argv, 0, "", stderr)
 
             stdout = io.StringIO()
             # CSVs an earlier run left that this one does not ask for.
             for name in ("actions.csv", "responses.csv"):
                 (root / name).write_text("stale\n", encoding="utf-8")
-            with contextlib.redirect_stdout(stdout):
+            with (
+                contextlib.redirect_stdout(stdout),
+                self.assertWarnsRegex(UserWarning, "^no recorded tick$") as warned,
+            ):
                 result = client.run_simulation(simulation, runner=fake_runner)
+            self.assertEqual(warned.filename, __file__)
+            self.assertIn("MONTE_SIM_WARNING: no recorded tick", result.stderr)
 
             self.assertEqual(
                 result.summary["instr_stats"]["KURU1.MONUSDC"]["num_submit_attempts"],
@@ -1341,15 +1349,23 @@ class HistoricalResearchTests(unittest.TestCase):
                     uploaded_files[local_path.name] = json.loads(
                         local_path.read_text(encoding="utf-8")
                     )
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                stderr = ""
+                if "summary.json" in argv[-1] and argv[0] == "ssh":
+                    stderr = "Compiling monte\nMONTE_SIM_WARNING: no recorded tick\n"
+                return subprocess.CompletedProcess(argv, 0, "", stderr)
 
             # CSVs an earlier run of edge_2 left, which this one does not ask for.
             (root / "edge_2").mkdir()
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
                 (root / "edge_2" / name).write_text("stale\n", encoding="utf-8")
             stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
+            with (
+                contextlib.redirect_stdout(stdout),
+                self.assertWarnsRegex(UserWarning, "^no recorded tick$") as warned,
+            ):
                 result = client.run_simulation_batch(batch, runner=fake_runner)
+            self.assertEqual(warned.filename, __file__)
+            self.assertIn("MONTE_SIM_WARNING: no recorded tick", result.stderr)
 
             self.assertEqual(result.summary, summary)
             self.assertEqual(

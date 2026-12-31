@@ -26,6 +26,22 @@ impl Traded {
         }
     }
 
+    /// Whether any trade here carries a venue time.
+    pub fn is_timed(&self) -> bool {
+        !self.by_venue_time.is_empty()
+    }
+
+    /// Drop the trades up to venue time `at`, and return whether any are left.
+    /// Trades without a venue time stay.
+    pub fn retain_after(&mut self, at: Timestamp) -> bool {
+        if self.is_timed() {
+            self.by_venue_time.retain(|time, _| *time > at);
+            self.quantity = self.by_venue_time.values().sum();
+            return self.is_timed();
+        }
+        true
+    }
+
     /// Return whether any deduction survives the new absolute level. An older
     /// deletion cannot retire a print from a later lifetime of the price.
     pub fn reconcile(&mut self, at: Timestamp, before: f64, after: f64) -> bool {
@@ -124,7 +140,7 @@ impl ShownDrops {
         let live = |drop: &ShownDrop| now.saturating_sub(drop.latest.at) <= feed.book_lead_ns;
         let mut fallback = Vec::new();
         let first = match (feed.matching, batch) {
-            (Matching::ReceiveTime, _) => None,
+            (Matching::ReceiveTime | Matching::NetChanges, _) => None,
             _ if feed.is_kraken_futures => batch,
             (_, None) => {
                 for ((_, label), drop) in self.levels.range((key, None)..=(key, Some(u64::MAX))) {
@@ -392,10 +408,10 @@ impl Reduction {
         // provisionally attributed to this cancellation.
         let removed = self.removed.min(self.depth);
         let restored = match self.model {
-            LevelQueueModel::Power => removed * (quantity / self.quantity),
+            LevelQueueModel::Power { .. } => removed * (quantity / self.quantity),
             // The unreported remainder still cancels from behind first.
             // Replace forced cancellations ahead before advancing further.
-            LevelQueueModel::RiskAverse => removed.min(quantity),
+            LevelQueueModel::RiskAverse | LevelQueueModel::PendleFront => removed.min(quantity),
         };
         let consumed = quantity.min(self.depth);
         self.depth -= consumed;
@@ -563,7 +579,7 @@ mod tests {
                 1.,
                 ahead,
                 ahead,
-                LevelQueueModel::Power,
+                LevelQueueModel::default(),
             );
             // Offset the first trade so that each subsequent allocation
             // boundary falls between a reduction and a trade-first print.
@@ -596,7 +612,7 @@ mod tests {
                 5.,
                 10000.,
                 10000.,
-                LevelQueueModel::Power,
+                LevelQueueModel::default(),
             );
         }
         for i in 0..10000 {
@@ -628,7 +644,7 @@ mod tests {
                 1.,
                 ahead,
                 ahead,
-                LevelQueueModel::Power,
+                LevelQueueModel::default(),
             );
         }
         // Ten alternating drops per group are enough to clear the depth.

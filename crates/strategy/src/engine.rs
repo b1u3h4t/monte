@@ -8,10 +8,11 @@ use crate::{
     StrategyMetrics, StrategyRuntime, rate_limit_backoff::RateLimitBackoff,
     submit_reject_policy::SubmitRejectPolicy,
 };
-use monte_actors::{ActorOrderEvent, ActorOrderEventKind, OrderIntent, StrategyMode};
+use monte_actors::{ActorOrderEvent, ActorOrderEventKind, HoldRange, OrderIntent, StrategyMode};
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
+use monte_engine::BookReachError;
 use monte_execution::{
     LiveOrder, OrderEvent, OrderManager, OrderManagerError, OrderRequest, actor_order_status,
 };
@@ -38,13 +39,9 @@ pub struct SharedFeeds<'a> {
 }
 
 impl<'a> SharedFeeds<'a> {
-    pub fn shared_valuation_changed(&self) -> bool {
-        self.all_valid && self.actor_valuation_changed == Some(true)
-    }
-
-    /// The batch has no valuation wakeup and no invalid or crossed feed.
-    pub fn quiet_inputs(&self) -> bool {
-        self.all_valid && self.actor_valuation_changed == Some(false)
+    /// Whether no feed is invalid or crossed.
+    pub fn all_valid(&self) -> bool {
+        self.all_valid
     }
 
     pub fn for_batch(data: &'a MarketDataEngine) -> Self {
@@ -58,21 +55,25 @@ impl<'a> SharedFeeds<'a> {
         }
     }
 
-    /// Compute the batch wake-up check once. Only use for cycles with the
-    /// same notifications and Actor valuation IDs (including both sides).
+    /// Check once whether `notifications` wake `strategy`'s Actors.
     /// Individual Actors still receive the original notifications.
     pub fn with_actor_notifications(
-        mut self,
+        self,
         strategy: &StrategyRuntime,
         notifications: &[SignalNotification],
     ) -> Self {
-        self.actor_valuation_changed =
-            Some(strategy.actor_valuation_notifications_changed(notifications));
+        self.with_valuation_changed(strategy.actor_valuation_notifications_changed(notifications))
+    }
+
+    /// Reuse that check among cycles with the same notifications whose Actors
+    /// read the same signals.
+    pub fn with_valuation_changed(mut self, changed: bool) -> Self {
+        self.actor_valuation_changed = Some(changed);
         self
     }
 
     /// Reuse only this case's previous metrics for an unchanged shared mark.
-    /// The batch must still be eligible for quiet-cycle reuse: no intervening
+    /// The case must still be eligible for quiet-cycle reuse: no intervening
     /// orders, deadlines, mode changes, signal tail or accounting changes.
     pub fn with_cached_metrics(mut self, metrics: Option<&'a StrategyMetrics>) -> Self {
         self.cached_metrics = metrics;
@@ -316,6 +317,7 @@ impl<'a> CycleNotifications<'a> {
 pub enum StrategyEngineBuildError {
     Strategy(StrategyBuildError),
     SignalGraph(SignalGraphBuildError),
+    BookReach(BookReachError),
     MissingPnlMarkSignal,
     MissingPnlMarkSignalForInstrument(InstrumentId),
     DefaultPnlMark(DefaultPnlMarkError),
@@ -327,6 +329,7 @@ impl fmt::Display for StrategyEngineBuildError {
         match self {
             Self::Strategy(error) => error.fmt(f),
             Self::SignalGraph(error) => error.fmt(f),
+            Self::BookReach(error) => error.fmt(f),
             Self::MissingPnlMarkSignal => write!(
                 f,
                 "missing PnL mark: set strategy.pnl_mark_signal or configure at least one Actor"
@@ -370,6 +373,9 @@ impl StrategyEngine {
             signal_registry,
         )?;
         market_data.apply_feed_settings(&config.feed_settings);
+        market_data
+            .check_book_reach()
+            .map_err(StrategyEngineBuildError::BookReach)?;
         let strategy = StrategyRuntime::from_config(config, options)?;
         for instrument in strategy.traded_instruments() {
             market_data.set_feed_seed_on_scalar(&instrument, false);
@@ -432,7 +438,7 @@ impl StrategyEngine {
 
     /// Only for stable batch cycles with unchanged metrics. A normal hold
     /// still synchronizes resting orders, retries cancels and prunes history.
-    pub fn batch_hold_range(&self) -> Option<(&std::ops::RangeInclusive<f64>, Option<Timestamp>)> {
+    pub fn batch_hold_range(&self) -> Option<(&HoldRange, Option<Timestamp>)> {
         if !matches!(self.resting_order_sync, RestingOrderSync::Clean)
             || !self.cancel_recovery.is_empty()
         {
@@ -489,12 +495,27 @@ impl StrategyEngine {
     /// operator sees when a strategy has not started. Each is listed while
     /// it holds the strategy, as `feeds_valid` judges it.
     pub fn unseeded_feeds(&self) -> Vec<&InstrumentId> {
-        self.unseeded_feeds_in(&self.market_data)
+        self.feed_indices
+            .needs_unmet(&self.market_data, &self.market_data)
     }
 
-    /// The same, against a market data engine shared with other strategies.
-    pub fn unseeded_feeds_in(&self, shared: &MarketDataEngine) -> Vec<&InstrumentId> {
-        self.feed_indices.needs_unmet(&self.market_data, shared)
+    /// The feeds whose missing book has held the strategy since it started, as
+    /// `market_data`, its own engine or one shared with other strategies, has
+    /// them. None once every feed has been valid together: a book lost after
+    /// that, such as in a recording gap, held the strategy only from then on.
+    pub fn feeds_never_seeded_in(&self, market_data: &MarketDataEngine) -> Vec<&InstrumentId> {
+        if self.feeds_seen_valid {
+            return Vec::new();
+        }
+        self.feed_indices
+            .needed_books_missing(&self.market_data, market_data)
+    }
+
+    /// The needed feeds whose book was missing or crossed at the last cycle,
+    /// each with when it was lost. Only a loss after every feed had been valid
+    /// together counts; [`Self::feeds_never_seeded_in`] covers one before.
+    pub fn missing_books_since(&self) -> BTreeMap<InstrumentId, Timestamp> {
+        self.feed_indices.missing_books_since(&self.market_data)
     }
 
     #[cfg(feature = "profiling")]
@@ -845,13 +866,31 @@ impl StrategyEngine {
     /// The hold also counts as the feed going invalid for order events, which
     /// otherwise learn it only from the next market data cycle: a silent feed
     /// brings none, and a fill racing these cancels would wake the Actors.
+    /// Likewise the first valid cycle evaluates every Actor, even if no cycle
+    /// ran during the hold and the update that ends it moves nothing.
     pub fn cancel_all_for_invalid_feed(
         &mut self,
         timestamp: Timestamp,
         trigger: ActionTriggerType,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
+        self.held_for_unseeded_feeds = true;
         self.cancel_all_open_orders(timestamp, trigger)
+    }
+
+    /// [`Self::cancel_all_for_invalid_feed`] for a strategy in a batch run,
+    /// against the signals and books it shares with the others.
+    pub fn cancel_all_for_invalid_feed_with_context(
+        &mut self,
+        timestamp: Timestamp,
+        trigger: ActionTriggerType,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) -> Result<StrategyEngineCycle, OrderManagerError> {
+        self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
+        self.held_for_unseeded_feeds = true;
+        let with_empty = self.with_empty_books(books).into_owned();
+        self.cancel_all_open_orders_from(timestamp, trigger, fair_values, &with_empty)
     }
 
     fn cancel_all_open_orders(
@@ -861,13 +900,23 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         let fair_values = self.signal_snapshots();
         let books = self.aggregate_books();
-        let pnl_mark_values = self.pnl_mark_values_from(&fair_values);
+        self.cancel_all_open_orders_from(timestamp, trigger_type, &fair_values, &books)
+    }
+
+    fn cancel_all_open_orders_from(
+        &mut self,
+        timestamp: Timestamp,
+        trigger_type: ActionTriggerType,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) -> Result<StrategyEngineCycle, OrderManagerError> {
+        let pnl_mark_values = self.pnl_mark_values_from(fair_values);
         let metrics = self.mark_to_pnl_mark_values(pnl_mark_values.as_ref(), timestamp);
         let CycleActions {
             order_intents,
             order_requests,
             action_records,
-        } = self.cancel_all_open_orders_with(timestamp, trigger_type, &fair_values, &books)?;
+        } = self.cancel_all_open_orders_with(timestamp, trigger_type, fair_values, books)?;
 
         Ok(StrategyEngineCycle {
             signal_notifications: Vec::new(),
@@ -1072,7 +1121,10 @@ impl StrategyEngine {
                 }
             };
             if let Some(applied_order_event) = &cycle.applied_order_event {
-                if matches!(applied_order_event, OrderEvent::Filled { .. }) {
+                if matches!(
+                    applied_order_event,
+                    OrderEvent::Filled { .. } | OrderEvent::FillReversed { .. }
+                ) {
                     last_fill = Some(applied_order_event.clone());
                 }
                 last_applied = Some(applied_order_event.clone());
@@ -1256,6 +1308,28 @@ impl StrategyEngine {
                     Fill::new(*side, *price, *quantity, *fee_quote),
                 );
             }
+            if let OrderEvent::FillReversed {
+                side,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } = applied_order_event
+            {
+                // The opposite trade at the same price, with the fee returned.
+                let opposite = match side {
+                    monte_core::Side::Buy => monte_core::Side::Sell,
+                    monte_core::Side::Sell => monte_core::Side::Buy,
+                };
+                self.strategy.apply_fill(
+                    &order.instrument,
+                    Fill::new(opposite, *price, *quantity, -*fee_quote),
+                );
+                // Before the marks, so a drawdown limit still stops it.
+                self.strategy
+                    .state
+                    .resume_reducing_after_reversal(timestamp);
+            }
             fill_record = self.fill_record_for(applied_order_event, &order, fair_values, books);
             debug_assert!(
                 !matches!(applied_order_event, OrderEvent::Filled { .. }) || fill_record.is_some(),
@@ -1342,6 +1416,7 @@ impl StrategyEngine {
         // Actors, so they see the mode it sets. Only here: an order event's
         // cycle is for that order, and a boundary is not one of its events.
         self.strategy.state.apply_trading_hours(timestamp);
+        self.strategy.update_minimum_marks(marks);
         // After the marks too, which may have just entered `ReducePosition`.
         self.strategy
             .stop_reduce_position_when_flat(self.order_manager.has_open_orders(), marks);
@@ -1397,6 +1472,10 @@ impl StrategyEngine {
         self.feed_indices
             .track_traded_books(data, self.strategy.actors());
         self.feed_indices.update_instrument_wakeups(data);
+        if self.feeds_seen_valid {
+            self.feed_indices
+                .note_missing_books(data, timestamp, feeds_valid);
+        }
         self.feed_indices
             .instrument_wakeups
             .append(&mut self.strategy.reference_wakeups);
@@ -1519,7 +1598,7 @@ impl StrategyEngine {
                 .rate_limit_backoff
                 .has_owed_cancels_due(timestamp, &self.order_manager)
         {
-            self.order_manager.prune_ended_unfilled(timestamp);
+            self.order_manager.prune_ended(timestamp);
             let cycle = StrategyEngineCycle {
                 signal_notifications: signal_notifications.into_stored(),
                 end_of_packet_signal_notifications: Vec::new(),
@@ -1572,6 +1651,9 @@ impl StrategyEngine {
         {
             self.strategy.wake_order_reference(id, usability_changed);
         }
+        for id in self.valuation_batch.changed_edges(&self.market_data) {
+            self.strategy.wake_edge(id);
+        }
     }
 
     fn collect_end_of_packet_cycle(
@@ -1587,6 +1669,7 @@ impl StrategyEngine {
             CycleNotifications::Store(signal_notifications),
             ActionTriggerType::EndOfPacket,
         )?;
+        self.valuation_batch.capture_edges(&self.market_data);
         self.finish_packet_cleanup();
         Ok(())
     }
@@ -1604,6 +1687,7 @@ impl StrategyEngine {
             CycleNotifications::Store(signal_notifications),
             ActionTriggerType::TimeClock,
         )?;
+        self.valuation_batch.capture_edges(&self.market_data);
         self.market_data.on_time_clock_cleanup();
         self.finish_packet_cleanup();
         Ok(())
@@ -1631,6 +1715,7 @@ impl StrategyEngine {
             let fair_values = self.signal_snapshots();
             if pnl_values_changed {
                 cycle.pnl_mark_values = self.pnl_mark_values_from(&fair_values);
+                self.strategy.update_minimum_marks(cycle.pnl_mark_values.as_ref());
             }
             if actor_values_changed && self.feeds_valid() {
                 let books = self.aggregate_books();
@@ -1670,6 +1755,8 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
         let notifications = signal_notifications.as_slice();
+        cycle.pnl_mark_values = self.pnl_mark_values_from(fair_values);
+        self.strategy.update_minimum_marks(cycle.pnl_mark_values.as_ref());
         if feeds_valid {
             self.collect_signal_tail_actions_from(
                 timestamp,
@@ -1681,7 +1768,6 @@ impl StrategyEngine {
             )?;
         }
 
-        cycle.pnl_mark_values = self.pnl_mark_values_from(fair_values);
         cycle.end_of_packet_signal_notifications = signal_notifications.into_stored();
         #[cfg(feature = "profiling")]
         match trigger_type {
@@ -1742,6 +1828,7 @@ impl StrategyEngine {
         timestamp: Timestamp,
     ) -> Option<StrategyMetrics> {
         let pnl_mark_values = self.pnl_mark_values_from(fair_values);
+        self.strategy.update_minimum_marks(pnl_mark_values.as_ref());
         self.mark_to_pnl_mark_values(pnl_mark_values.as_ref(), timestamp)
     }
 
@@ -2334,6 +2421,7 @@ fn actor_order_event_from_execution(event: &OrderEvent, order: &LiveOrder) -> Ac
 fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
     let mut manager = OrderManager::new(options.strategy_id.clone())
         .with_modify_total_fixed_at_intent(options.modify_total_fixed_at_intent)
+        .with_filled_order_pruning(options.prunes_filled_orders)
         .with_cancel_identifier(options.default_cancel_identifier);
     for (instrument, cancel_identifier) in &options.cancel_identifiers {
         manager =
@@ -2345,6 +2433,10 @@ fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
 fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
     match event {
         OrderEvent::Accepted { .. } => ActorOrderEventKind::Accepted,
+        OrderEvent::Rejected {
+            reason: monte_execution::RejectReason::OrderNotLive(_),
+            ..
+        } => ActorOrderEventKind::ModifyParentNotLive,
         OrderEvent::Rejected { reason, .. } => ActorOrderEventKind::Rejected {
             reason: reason.to_string(),
         },
@@ -2367,6 +2459,9 @@ fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
             price: *price,
             quantity: *quantity,
             fee_quote: *fee_quote,
+        },
+        OrderEvent::FillReversed { fill_id, .. } => ActorOrderEventKind::FillReversed {
+            fill_id: fill_id.clone(),
         },
         OrderEvent::GroupFill { .. } => unreachable!("manager normalizes group fills"),
         OrderEvent::Expired { .. } => ActorOrderEventKind::Expired,

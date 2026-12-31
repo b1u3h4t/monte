@@ -62,7 +62,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 Startup, before any order:
 
 1. Claims exclusive locks on hashed API key and OKX `uid` (`GET /api/v5/account/config`, refusing if `uid` is missing) before any account mutation.
-2. Resolves `native_id` from `GET /api/v5/public/instruments`, checking `instrument` mapping and `tick_size` as a multiple of `tickSz`.
+2. Resolves `native_id` from `GET /api/v5/public/instruments`, checking `instrument` mapping and `tick_size` as a multiple of `tickSz`, and reads the `instIdCode` that WS order requests carry instead of `instId`.
 3. Perps: verifies `leverage <= lever` and `posMode == "net_mode"`.
 4. Lists all open orders (`GET /api/v5/trade/orders-pending`); any order on another instrument stops startup. Cancels own instrument in batches of 20 (`resting_at_startup`).
 5. Perps: sets cross-margin leverage and reads starting position. Spot: reads starting base balance.
@@ -87,6 +87,7 @@ Shutdown:
 | **Ambiguous timeouts** (`50004`, `51149`) | Recoverable | Triggers reconnect recovery to reconcile order state over REST |
 | **Failed dead-man switch refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `cancel-all-after` cannot be re-armed |
 | **Liquidation, ADL, or delivery** (Auto-Deleveraging forced unwind or contract expiry settlement: `full_liquidation`, `partial_liquidation`, `adl`, `delivery`) | Fatal | Socket cancels + REST sweep (disarming switch only if sweep succeeds) and stop |
+| **`orders` subscription ended by the connection limit** (`channel-conn-count-error`, 30 connections per sub-account) | Fatal | Socket cancels + REST sweep and stop |
 | **Foreign instrument or unknown `clOrdId`** | Fatal | Socket cancels + REST sweep and stop |
 | **Vanished acknowledged order or recovery timeout** | Fatal | Socket cancels + REST sweep and stop |
 | **Balance or position mismatch** | Fatal | Socket cancels + REST sweep and stop |

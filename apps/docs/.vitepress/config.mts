@@ -15,6 +15,16 @@ import {
 } from "./og.mjs";
 import { generateLlmsFiles } from "./llms.mjs";
 
+// Give headings the same IDs as GitHub, so that a link to a heading works in
+// both places. VitePress's own rule turns "1. Ticks" into "_1-ticks", for example.
+// `scripts/docs/check_links.py` checks links against this rule; keep them the same.
+const githubSlug = (heading: string) =>
+  heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, "")
+    .replace(/\s/g, "-");
+
 const siteUrl = resolveSiteUrl();
 const ogPages = new Map<
   string,
@@ -44,6 +54,7 @@ const config = withMermaid({
   ignoreDeadLinks: true,
   markdown: {
     html: false,
+    anchor: { slugify: githubSlug },
     config(md) {
       const repoGithubUrl = "https://github.com/monad-xyz/monte";
       const configDir = path.dirname(fileURLToPath(import.meta.url));
@@ -393,6 +404,7 @@ const config = withMermaid({
             items: [
               { text: "Expression", link: "/signals/expression" },
               { text: "ImpliedApy", link: "/signals/implied-apy" },
+              { text: "RealizedApy", link: "/signals/realized-apy" },
               { text: "LinearCombination", link: "/signals/linear-combination" },
               { text: "TreeEnsemble", link: "/signals/tree-ensemble" },
               { text: "Cond", link: "/signals/cond" },
@@ -428,12 +440,14 @@ const config = withMermaid({
               { text: "Crystal", link: "/venues/market-data/crystal" },
               { text: "Aero Slipstream (SLIPSTREAM)", link: "/venues/market-data/slipstream" },
               { text: "Aftermath Perps (AFPERPS)", link: "/venues/market-data/aftermath-perps" },
+              { text: "Arcus", link: "/venues/market-data/arcus" },
               { text: "Aster", link: "/venues/market-data/aster" },
               { text: "ATLAS", link: "/venues/market-data/atlas" },
               { text: "Based (Atlas)", link: "/venues/market-data/based" },
               { text: "Binance", link: "/venues/market-data/binance" },
               { text: "Bitget", link: "/venues/market-data/bitget" },
               { text: "Bullet", link: "/venues/market-data/bullet" },
+              { text: "BULK", link: "/venues/market-data/bulk" },
               { text: "Bybit", link: "/venues/market-data/bybit" },
               { text: "Coinbase", link: "/venues/market-data/coinbase" },
               { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
@@ -469,6 +483,7 @@ const config = withMermaid({
             ],
           },
           { text: "Tardis.dev Replay Fallback", link: "/venues/market-data/tardis" },
+          { text: "CryptoHFTData (Aster Backfill)", link: "/venues/market-data/cryptohftdata" },
           {
             text: "Order Entry by Venue",
             link: "/venues/order-entry/",
@@ -478,6 +493,7 @@ const config = withMermaid({
               { text: "HelloTrade", link: "/venues/order-entry/hellotrade" },
               { text: "Crystal", link: "/venues/order-entry/crystal" },
               { text: "Aftermath Perps (AFPERPS)", link: "/venues/order-entry/aftermath-perps" },
+              { text: "Arcus", link: "/venues/order-entry/arcus" },
               { text: "ATLAS", link: "/venues/order-entry/atlas" },
               { text: "Based (Atlas)", link: "/venues/order-entry/based" },
               { text: "Binance", link: "/venues/order-entry/binance" },

@@ -1,6 +1,34 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[test]
+fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
+    let with_edge = |edge: &str| {
+        let json = VALID_STRATEGY
+            .replace(r#""baseline_edge_bps": 1"#, &format!(r#""baseline_edge_bps": {edge}"#))
+            .replace(r#""baseline_edge_bps": 2"#, &format!(r#""baseline_edge_bps": {edge}"#));
+        StrategyConfig::from_json(&json)
+    };
+    for (edge, expected) in [
+        ("3", EdgeConfig::Fixed(3.0)),
+        ("1e-05", EdgeConfig::Fixed(1e-5)),
+        (
+            r#""Midpoint:okx""#,
+            EdgeConfig::Signal(SignalId::from("Midpoint:okx")),
+        ),
+    ] {
+        let config = with_edge(edge).unwrap();
+        assert_eq!(config.actors.len(), 2);
+        for actor in &config.actors {
+            assert_eq!(actor.fields().baseline_edge_bps, &expected);
+        }
+    }
+    for edge in ["-1", r#""Midpoint:missing""#, "true", "null", "[2]"] {
+        let error = with_edge(edge).unwrap_err().to_string();
+        assert!(error.contains("baseline_edge_bps"), "{edge}: {error}");
+    }
+}
+
 const VALID_STRATEGY: &str = r#"
     {
       "actors": [
@@ -584,6 +612,29 @@ fn max_feed_silence_seconds_names_a_feed_and_a_positive_limit() {
         RuntimeConfig::from_json(&with(r#"{"COINBASE.MONUSD": 1e12}"#)),
         "max_feed_silence_seconds.COINBASE.MONUSD: must be a positive number of seconds, at most 86400",
     );
+}
+
+#[test]
+fn a_strategy_sets_a_positive_silence_limit_per_feed() {
+    let with = |seconds: &str| {
+        let mut raw: serde_json::Value = serde_json::from_str(&valid_runtime_json()).unwrap();
+        raw["strategy"]["feed_settings"] = serde_json::from_str(&format!(
+            r#"{{"COINBASE.MONUSD": {{"max_feed_silence_seconds": {seconds}}}}}"#
+        ))
+        .unwrap();
+        RuntimeConfig::from_json(&raw.to_string())
+    };
+    let config = with("2.5").unwrap();
+    assert_eq!(
+        max_feed_silence_from_settings(&config.strategy.feed_settings),
+        BTreeMap::from([(InstrumentId::from("COINBASE.MONUSD"), 2.5)])
+    );
+    for bad in ["0", "-1", "86401"] {
+        assert_validation_message_contains(
+            with(bad),
+            "feed_settings.COINBASE.MONUSD.max_feed_silence_seconds: must be a positive number of seconds, at most 86400",
+        );
+    }
 }
 
 #[test]
@@ -3727,6 +3778,37 @@ fn based_perp_and_spot_venue_config_validation() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("BASED spot has no native modify"), "{err}");
+}
+
+#[test]
+fn arcus_venue_names_its_market_and_account() {
+    let json = valid_runtime_json()
+        .replace(DEFAULT_VENUE, r#""venue": {
+            "type": "Arcus", "instrument": "ARCUS.BTCUSDGP", "market": "BTC-USD",
+            "account_address": "0xabcdef0123456789abcdef0123456789abcdef01",
+            "tick_size": 1.0, "network": "testnet"
+        }"#)
+        .replace("KURU2.MONUSDC", "ARCUS.BTCUSDGP");
+    let config = RuntimeConfig::from_json(&json).unwrap();
+    let venue = &config.venues[0];
+    assert_eq!(venue.key_use(), KeyUse::Unshared);
+    assert_eq!(venue.venue_type(), "Arcus");
+    assert_eq!(venue.tick_size(), Some(1.0));
+    assert!(venue.signs_with_key());
+    let VenueConfig::Arcus(arcus) = venue else { panic!() };
+    assert_eq!((arcus.account_index, arcus.network), (0, Some(NetworkConfig::Testnet)));
+    for (old, new, expected) in [
+        (r#""market": "BTC-USD","#, "", "venue.market: missing"),
+        ("0xabcdef", "0x", "venue.account_address: expected"),
+        (r#""tick_size": 1.0"#, r#""tick_size": 0"#, "venue.tick_size"),
+        (r#""market""#, r#""account_index": 10, "market""#, "venue.account_index: must be 0 to 9"),
+        (r#""market""#, r#""shutdown_grace_secs": 0, "market""#, "venue.shutdown_grace_secs"),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&json.replace(old, new)),
+            expected,
+        );
+    }
 }
 
 #[test]

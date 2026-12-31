@@ -34,6 +34,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | --- | --- |
 | **Post-only** | Every `Quoter` must set `post_only: true` (validated at startup) so resting quotes cannot accidentally cross and take liquidity inside a placement tx |
 | **Price grid** | At most 5 significant figures; chain-rejected prices return as order rejections |
+| **Minimum value** | A resting order must be worth at least the market's `min_size` (5 USDC on MON/USDC). IOC orders can be worth less, so an Aggressor can close a leftover that a Quoter cannot |
 | **No gas estimate** | Calls that would revert (e.g. crossing post-only) revert on chain and map to rejections; off-tick / below-min fail before send (both count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
 | **Client order IDs (`cloid`)** | Assigned at submit before sending |
 | **Pre-ack cancels** | Cancels can be sent while submit is pending (later nonce lands after submit). If submit reverts, `cancelOrder` succeeds with no event and only the submit reject is reported; cloid stays reserved until cancel receipt |
@@ -119,10 +120,17 @@ Shutdown:
 | `network` | No | `"mainnet"` | `"mainnet"` (Monad chain `143`) or `"testnet"` (chain `10143`); startup refuses an `RPC_URL` serving another chain |
 | `pending_timeout_secs` | No | `30` | Must exceed `22` (longest send duration) |
 | `shutdown_grace_secs` | No | `30` | Seconds to wait for shutdown cancels |
+| `private_key_env` | No | `STRATEGY_PRIVATE_KEY` | Env var holding the wallet key |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap; unknown fields (including legacy `confirmations`, `gas_limit_cap`) rejected |
 
-- **Secrets:** wallet private key + `RPC_URL`.
+### Secrets (`secrets.env`)
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `STRATEGY_PRIVATE_KEY` | Required | The wallet's private key. Override with `private_key_env` |
+| `RPC_URL` | Required | `https://` Monad node address |
+| `MAX_FEE_PER_GAS_WEI`, `MAX_PRIORITY_FEE_PER_GAS_WEI` | Follow the network | [Gas fee limits](../../operations/live-strategies.md#secrets) |
 
 ## Implementation Notes
 
@@ -131,5 +139,5 @@ Shutdown:
 | Code | `crates/venues/src/crystal/` (`crystal-oe` thread); shared worker/sweep in `crates/venues/src/evm/live.rs` |
 | Send timing | One thread per tx via `eth_sendRawTransactionSync` ([Sending](../../architecture/prod-strategy-architecture.md#sending), [Nonces](../../architecture/prod-strategy-architecture.md#nonces)); `send_start_ts` / `send_done_ts` are call start and receipt times |
 | Gas limits (`abi.rs`) | Limit / replace `350,000` · Cancel `250,000` · IOC `600,000` |
-| Capabilities (`CRYSTAL`) | `client_order_ids: true` (`replaceOrder` keeps cloid), `modify: Supported` (`rejected_modify_keeps_parent: true`), `requires_post_only: true`, `fills_report_fees: true`, `cancel_all: false` |
+| Capabilities (`CRYSTAL`) | `client_order_ids: true` (`replaceOrder` keeps cloid), `modify: Supported` (`rejected_modify_keeps_parent: true`), `requires_post_only: true`, `min_notional_covers_ioc: false`, `fills_report_fees: true`, `cancel_all: false` |
 | Checked live | No funded order has been placed through the adapter yet |

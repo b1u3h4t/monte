@@ -13,6 +13,7 @@ mod feed_overrides;
 mod iteration_validation;
 pub mod phoenix;
 mod price_collar;
+mod signal_rename;
 mod signal_runner;
 mod trading_hours;
 mod validation;
@@ -27,7 +28,8 @@ pub use aftermath_perps::{
     AftermathPerpsVenueConfig, DEFAULT_AFPERPS_MAX_GAS_BUDGET_MIST,
 };
 pub use actor_config::{
-    ActorConfig, ActorFields, AggressorConfig, IterationConfig, PriceChangeMode, QuoterConfig,
+    ActorConfig, ActorFields, AggressorConfig, EdgeConfig, IterationConfig, PriceChangeMode,
+    QuoterConfig,
 };
 pub use atlas::AtlasVenueConfig;
 pub use based::{
@@ -71,9 +73,9 @@ pub struct RuntimeConfig {
     /// Which blocks the live stream of an on-chain venue's feeds follows.
     /// Off-chain feeds are unaffected.
     pub onchain_blocks: OnchainBlocks,
-    /// Live only: how many seconds a feed may go without an envelope before
-    /// the runtime marks it stale, for feeds that should not use the default.
-    /// See docs/architecture/feed-validity.md.
+    /// Live only: replaces the strategy's own
+    /// `feed_settings.<instrument>.max_feed_silence_seconds`, which simulation
+    /// also reads. Prefer that, or `feed_overrides` for a live-only change.
     pub max_feed_silence_seconds: BTreeMap<InstrumentId, f64>,
     /// Live only: per-instrument subject, seeding, book policy, and staleness overrides.
     pub feed_overrides: BTreeMap<InstrumentId, FeedRuntimeOverride>,
@@ -284,6 +286,7 @@ venue_configs! {
     /// defaults to the signer's own root account.
     Kuru2(KuruVenueConfig),
     Crystal(CrystalVenueConfig),
+    Arcus(ArcusVenueConfig),
     EdgeX(EdgeXVenueConfig),
     Extended(ExtendedVenueConfig),
     HelloTrade(HelloTradeVenueConfig),
@@ -373,6 +376,7 @@ impl VenueConfig {
             Self::Atlas(config) => config.instrument.as_ref(),
             Self::Kuru2(config) => config.instrument.as_ref(),
             Self::Crystal(config) => config.instrument.as_ref(),
+            Self::Arcus(config) => config.instrument.as_ref(),
             Self::EdgeX(config) => config.instrument.as_ref(),
             Self::Extended(config) => config.instrument.as_ref(),
             Self::HelloTrade(config) => config.instrument.as_ref(),
@@ -403,7 +407,7 @@ impl VenueConfig {
         match self {
             Self::Kuru2(venue) => venue.target_base_quantity,
             Self::Crystal(venue) => venue.target_base_quantity,
-            Self::EdgeX(_) => None,
+            Self::Arcus(_) | Self::EdgeX(_) => None,
             Self::Extended(venue) => venue.target_base_quantity,
             Self::Kraken(venue) => venue.target_base_quantity,
             Self::Okx(venue) => venue.target_base_quantity,
@@ -472,6 +476,7 @@ impl VenueConfig {
             Self::Polymarket(_) => KeyUse::ClobOrders,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
+            | Self::Arcus(_)
             | Self::EdgeX(_)
             | Self::Extended(_)
             | Self::HelloTrade(_)
@@ -498,6 +503,7 @@ impl VenueConfig {
             Self::Atlas(config) => config.private_key_env.as_deref(),
             Self::Kuru2(config) => config.private_key_env.as_deref(),
             Self::Crystal(config) => config.private_key_env.as_deref(),
+            Self::Arcus(config) => config.private_key_env.as_deref(),
             Self::EdgeX(config) => config.private_key_env.as_deref(),
             Self::Extended(config) => config.private_key_env.as_deref(),
             Self::HelloTrade(config) => config.private_key_env.as_deref(),
@@ -530,6 +536,7 @@ impl VenueConfig {
             Self::Atlas(config) => config.tick_size,
             Self::Kuru2(config) => config.tick_size,
             Self::Crystal(config) => config.tick_size,
+            Self::Arcus(config) => config.tick_size,
             Self::EdgeX(config) => config.tick_size,
             Self::Extended(config) => config.tick_size,
             Self::HelloTrade(config) => config.tick_size,
@@ -798,6 +805,12 @@ pub struct FeedSettings {
     /// either way. Defaults to `true`.
     #[serde(default = "requires_book_by_default")]
     pub requires_book: bool,
+    /// How many seconds the feed may go silent before the strategy cancels
+    /// every order and waits for it, live and in simulation. Unset, 30 s
+    /// off-chain and 90 s on-chain. See "Silent feeds" in
+    /// docs/architecture/feed-validity.md.
+    #[serde(default)]
+    pub max_feed_silence_seconds: Option<f64>,
 }
 
 impl Default for FeedSettings {
@@ -810,8 +823,21 @@ impl Default for FeedSettings {
             archive_source: None,
             archive_channel: None,
             requires_book: requires_book_by_default(),
+            max_feed_silence_seconds: None,
         }
     }
+}
+
+/// The silence limits `feed_settings` sets, in seconds.
+pub fn max_feed_silence_from_settings(
+    feed_settings: &BTreeMap<InstrumentId, FeedSettings>,
+) -> BTreeMap<InstrumentId, f64> {
+    feed_settings
+        .iter()
+        .filter_map(|(instrument, settings)| {
+            Some((instrument.clone(), settings.max_feed_silence_seconds?))
+        })
+        .collect()
 }
 
 fn requires_book_by_default() -> bool {

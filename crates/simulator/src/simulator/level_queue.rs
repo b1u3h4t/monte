@@ -31,8 +31,7 @@ pub(super) enum QueueModel {
     /// each cancel.
     Levels(LevelFeed),
     /// Concentrated-liquidity AMM pool (Uniswap v3 / v4): IOC swaps walk the
-    /// drawn tick levels (de-grossing the level's fee so `fee_quote` is not
-    /// double-charged), and resting range orders fill pro-rata / on crossing
+    /// pre-fee tick levels, and resting range orders fill on crossing
     /// with no FIFO queue ahead of them.
     Clmm,
     /// Pendle V2 AMM pool: drawn PT/YT books already include the time-varying
@@ -64,6 +63,9 @@ impl QueueModel {
                     SourceExchange::Atlas => Matching::Sequence,
                     SourceExchange::Upbit => Matching::SnapshotInterval,
                     SourceExchange::Hyperliquid if book_lead_ns > 0 => Matching::Exact,
+                    // A trade and the update it causes share an engine time.
+                    SourceExchange::Arcus => Matching::Exact,
+                    SourceExchange::Bullet => Matching::NetChanges,
                     _ => Matching::ReceiveTime,
                 },
                 is_kraken_futures: false,
@@ -90,7 +92,8 @@ impl QueueModel {
             // Binance recordings from its 20-level partial stream are images;
             // its diff-depth recordings send changes, and `apply_changes`
             // reads the feed as one once the first arrives.
-            SourceExchange::HelloTrade | SourceExchange::Binance => levels(true, 0),
+            SourceExchange::Binance => levels(true, BBO_BOOK_LEAD_NS),
+            SourceExchange::HelloTrade => levels(true, 0),
             // Measured 2026-12-22 on live wss://perp-api.phoenix.trade/v1/ws across
             // 5 markets (SOL, BTC, ZEC, NEAR, MSTR; 218,861 l2Book images, 8,690 trades):
             // 8,690/8,690 trades arrived before the first l2Book at or after their Solana
@@ -139,8 +142,8 @@ impl QueueModel {
             SourceExchange::Gate => levels(false, GATE_BOOK_LEAD_NS),
             // Measured 2026-12-11 (123 & 376 trades): book leads 90–95% of trades (p50 21.6 ms, p90 39.5 ms).
             SourceExchange::Polymarket => levels(false, 50_000_000),
-            SourceExchange::Bitget
-            | SourceExchange::Bybit
+            SourceExchange::Bitget => levels(false, BBO_BOOK_LEAD_NS),
+            SourceExchange::Bybit
             | SourceExchange::Cdc
             | SourceExchange::Kucoin
             | SourceExchange::Kraken
@@ -172,10 +175,20 @@ impl QueueModel {
                 },
             )
             .map(Self::PendleLob),
+            // Measured 2026-12-28 on live wss://api.arcus.xyz/v1/ws: the book
+            // arrives first for 563 of 786 trades, by up to 20.5 ms. See
+            // level-venue-measurements.md.
+            SourceExchange::Arcus => levels(false, ARCUS_BOOK_LEAD_NS),
             // Aggregate trades may already be reflected in Aster depth.
             SourceExchange::Aster => None,
-            // Bullet simulation is not enabled in this integration.
-            SourceExchange::Bullet => None,
+            // Measured 2026-12-26 on live wss://tradingapi.bullet.xyz/ws:
+            // 98.4% (1,314/1,336, 5 markets) and 98.7% (863/874, 3 markets) of
+            // exact-drop matches arrived trade-first (median 49-54 ms before the
+            // 100 ms conflated @depth100 update), and 0 ms minimizes mismatches.
+            // See level-venue-measurements.md.
+            SourceExchange::Bullet => levels(false, 0),
+            // BULK is market data only: its ~25 ms taker delay and rebates are not modelled.
+            SourceExchange::Bulk => None,
             // Gum's image leads the print it shows by a few milliseconds. The
             // lead needs a longer recording before a queue model relies on it.
             SourceExchange::Gum => None,
@@ -190,6 +203,13 @@ impl QueueModel {
 /// Hyperliquid sends a block's book image about a tenth of a millisecond
 /// before that block's trades, so 5 ms covers the lead with room to spare.
 const HYPERLIQUID_BOOK_LEAD_NS: Timestamp = 5 * NS_PER_MS;
+/// Arcus sends each event's trades and book change on separate channels, either
+/// one first. The book led by up to 20.5 ms (99 in 100 by under 11.3 ms) on
+/// 2026-12-28. They pair by engine time, so a wide window costs little.
+const ARCUS_BOOK_LEAD_NS: Timestamp = 50 * NS_PER_MS;
+/// Binance's `@bookTicker` and Bitget's `books1` show many trades first, 99 in
+/// 100 of them by under 7.5 ms on 2026-12-26.
+const BBO_BOOK_LEAD_NS: Timestamp = 10 * NS_PER_MS;
 /// Coinbase's book shows most trades before the trade arrives: by 14 ms at the
 /// median, and under 90 ms for 99 in 100.
 const COINBASE_BOOK_LEAD_NS: Timestamp = 100 * NS_PER_MS;
@@ -219,6 +239,13 @@ pub(super) enum Matching {
     Exact,
     Sequence,
     SnapshotInterval,
+    /// Each book message, a snapshot or a delta, holds every change up to its
+    /// venue time. One at or after a trade's venue time includes the trade,
+    /// even if it is a delta that leaves out the level for ending where it
+    /// began. An earlier one does not, even if it arrives later. A snapshot
+    /// without a venue time is the recorder repeating the book it holds, and
+    /// so includes no more trades than the last message did.
+    NetChanges,
 }
 
 impl Matching {
@@ -226,7 +253,9 @@ impl Matching {
         match self {
             Self::ReceiveTime => None,
             Self::Exact if update.as_book_snapshot().is_some() => None,
-            Self::Exact | Self::SnapshotInterval => update.header.venue_timestamp_ns,
+            Self::Exact | Self::SnapshotInterval | Self::NetChanges => {
+                update.header.venue_timestamp_ns
+            }
             Self::Sequence => update.header.source_sequence,
         }
     }
@@ -284,11 +313,12 @@ pub(super) fn cancel_share_ahead_for_model(
     model: LevelQueueModel,
     ahead: f64,
     level_quantity: f64,
-    exponent: f64,
 ) -> f64 {
     match model {
-        LevelQueueModel::Power => cancel_share_ahead(ahead / level_quantity, exponent),
-        LevelQueueModel::RiskAverse => 0.0,
+        LevelQueueModel::Power {
+            cancel_ahead_exponent,
+        } => cancel_share_ahead(ahead / level_quantity, cancel_ahead_exponent),
+        LevelQueueModel::RiskAverse | LevelQueueModel::PendleFront => 0.0,
     }
 }
 
@@ -381,6 +411,15 @@ impl LevelQueuePosition {
         }
     }
 
+    /// An order joining a PENDLELOB level that shows `quantity`, on the side of
+    /// it that `model` says, or one out of view.
+    pub(super) fn joining_pendle(quantity: Option<f64>, model: LevelQueueModel) -> Self {
+        match (quantity, model) {
+            (Some(quantity), LevelQueueModel::PendleFront) => Self::in_view(0.0, quantity),
+            _ => Self::joining(quantity),
+        }
+    }
+
     /// The order's level was traded through, so the taker took everything
     /// real on it on the way to the price it printed at.
     pub(super) fn clear_through(&mut self, batch: Option<Timestamp>, cutoff: Option<u64>) {
@@ -453,7 +492,6 @@ impl LevelQueuePosition {
         &mut self,
         quantity: f64,
         model: LevelQueueModel,
-        exponent: f64,
         pending: Option<Pending<'_>>,
     ) {
         let Self::InView {
@@ -472,7 +510,7 @@ impl LevelQueuePosition {
         if canceled > QTY_EPSILON {
             if !joins_behind.take_match(canceled) {
                 let behind = (level_quantity - ahead).max(0.0);
-                let share = cancel_share_ahead_for_model(model, ahead, level_quantity, exponent);
+                let share = cancel_share_ahead_for_model(model, ahead, level_quantity);
                 let most = canceled.min(ahead);
                 // `canceled - behind` is `ahead - quantity`, which rounding can
                 // put a hair above `ahead`.
@@ -493,7 +531,6 @@ impl LevelQueuePosition {
         *held = quantity;
     }
 
-    #[cfg(test)]
     pub(crate) fn ahead(&self) -> Option<f64> {
         match self {
             Self::OutOfView => None,
@@ -502,12 +539,23 @@ impl LevelQueuePosition {
     }
 }
 
+/// Whether one side of a book was ever lost, as when the recorder's connection
+/// drops, and when the recorder received what seeded it again.
+#[derive(Clone, Copy, Debug, Default)]
+enum Reseed {
+    #[default]
+    NeverLost,
+    Lost,
+    ReceivedAt(Timestamp),
+}
+
 /// The venue's levels as its book messages showed them, what trades took
 /// from them since, and what our own aggressive orders took.
 #[derive(Clone, Debug)]
 pub(super) struct LevelBook {
     /// After a gap, one side can recover from deltas before the other.
     awaiting_seed: [bool; 2],
+    reseeds: [Reseed; 2],
     feed: LevelFeed,
     quantities: Arc<BTreeMap<LevelKey, f64>>,
     /// On a venue that sends images, each side's deepest price in the last
@@ -544,6 +592,7 @@ impl LevelBook {
             feed,
             // Kalshi deltas cannot establish depth at untouched prices.
             awaiting_seed: [feed.is_kalshi; 2],
+            reseeds: Default::default(),
             quantities: Arc::default(),
             deepest_bid: None,
             deepest_ask: None,
@@ -590,6 +639,7 @@ impl LevelBook {
         self.deepest_bid = source.deepest_bid;
         self.deepest_ask = source.deepest_ask;
         self.awaiting_seed = source.awaiting_seed;
+        self.reseeds = source.reseeds;
         // These feeds have no case-specific reduction cutoffs. Only
         // simulated consumption depends on which orders this case sent.
         self.traded.clone_from(&source.traded);
@@ -630,6 +680,24 @@ impl LevelBook {
     pub(super) fn invalidate(&mut self) {
         *self = Self::new(self.feed);
         self.awaiting_seed = [true; 2];
+        self.reseeds = [Reseed::Lost; 2];
+    }
+
+    /// Note when the recorder received the update just applied, in case it
+    /// seeded a side that was lost.
+    pub(super) fn note_reseed(&mut self, received: Timestamp) {
+        for (reseed, awaiting) in self.reseeds.iter_mut().zip(self.awaiting_seed) {
+            if matches!(reseed, Reseed::Lost) && !awaiting {
+                *reseed = Reseed::ReceivedAt(received);
+            }
+        }
+    }
+
+    /// Whether a trade against `side` happened at the venue before that side
+    /// was last seeded after a loss. The new book already shows what it took.
+    pub(super) fn predates_reseed(&self, side: Side, venue_time: Timestamp) -> bool {
+        matches!(self.reseeds[side_rank(side) as usize],
+            Reseed::ReceivedAt(at) if venue_time < at)
     }
 
     pub(super) fn awaiting_seed(&self, side: Side) -> bool {
@@ -657,17 +725,25 @@ impl LevelBook {
     ) {
         // A recorder image repeats the latest book, which can still lag
         // prints. An invalidation already resets the book before reseeding.
-        if recorder && self.feed.is_kalshi {
+        let nets_changes = self.feed.matching == Matching::NetChanges;
+        if nets_changes || (recorder && self.feed.is_kalshi) {
             self.expire(snapshot.timestamp);
+        }
+        if nets_changes && let Some(at) = batch {
+            self.traded.retain(|_, traded| traded.retain_after(at));
         }
         self.shown_drops
             .expire(snapshot.timestamp, self.feed.book_lead_ns);
-        let preserve_prints = (self.feed.is_kraken_futures || (self.feed.is_kalshi && recorder))
-            && !self.recovering();
+        let preserve_prints =
+            (self.feed.is_kraken_futures || nets_changes || (self.feed.is_kalshi && recorder))
+                && !self.recovering();
         self.awaiting_seed = [false; 2];
-        let mut shown = BTreeMap::new();
-        let deepest_bid = insert_side(self.feed, &mut shown, Side::Buy, &snapshot.bids);
-        let deepest_ask = insert_side(self.feed, &mut shown, Side::Sell, &snapshot.asks);
+        let mut levels = Vec::with_capacity(snapshot.bids.len() + snapshot.asks.len());
+        let deepest_bid = append_side(self.feed, &mut levels, Side::Buy, &snapshot.bids);
+        let deepest_ask = append_side(self.feed, &mut levels, Side::Sell, &snapshot.asks);
+        // Each side arrives sorted, so building the map at once skips a
+        // search per level. The last of two levels at one price wins.
+        let mut shown = BTreeMap::from_iter(levels);
         // An image reaches only so deep, so a price past its edge is out of
         // view rather than empty: that level keeps what it last showed, less
         // what trades took from it since, until an image reaches it again. A
@@ -788,6 +864,11 @@ impl LevelBook {
         // edge past which a level is out of view.
         self.feed.images = false;
         self.expire(timestamp);
+        // Before the changes, which can name a level whose trades are newer.
+        let nets_until = batch.filter(|_| self.feed.matching == Matching::NetChanges);
+        if let Some(at) = nets_until {
+            self.traded.retain(|_, traded| traded.retain_after(at));
+        }
         for change in changes {
             let price = self.feed.matching_price(change.price);
             let key = LevelKey::new(change.side, price);
@@ -806,7 +887,8 @@ impl LevelBook {
                     && batch.is_some_and(|at| {
                         let before = self.quantities.get(&key).copied().unwrap_or_default();
                         traded.reconcile(at, before, change.qty_after)
-                    });
+                    })
+                    || nets_until.is_some() && traded.is_timed();
                 if !pending {
                     self.traded.remove(&key);
                 }
@@ -962,6 +1044,7 @@ impl LevelBook {
         batch: Option<Timestamp>,
     ) {
         let mut inserted_traded = false;
+        let better_batch = batch.filter(|_| self.feed.matching == Matching::NetChanges);
         let may_have_better = match resting_side {
             Side::Buy => self.best_bid_bound.is_some_and(|b| b > price),
             Side::Sell => self.best_ask_bound.is_some_and(|a| a < price),
@@ -976,7 +1059,7 @@ impl LevelBook {
                 self.traded
                     .entry(key)
                     .or_default()
-                    .add(timestamp, None, f64::INFINITY);
+                    .add(timestamp, better_batch, f64::INFINITY);
                 inserted_traded = true;
                 found_better = true;
             }
@@ -1235,6 +1318,20 @@ impl LevelBook {
         self.aggressed.clear();
     }
 
+    /// A fee change alters gross base per unit of curve liquidity on bids.
+    /// Preserve the net base already consumed before capping to new depth.
+    pub(super) fn rescale_clmm_bid(&mut self, key: LevelKey, old: Option<u32>, new: Option<u32>) {
+        if key.side() == Side::Buy
+            && old != new
+            && let (Some(old), Some(new)) = (old, new)
+            && new < 1_000_000
+            && old < 1_000_000
+            && let Some(taken) = self.aggressed.get_mut(&key)
+        {
+            *taken *= f64::from(1_000_000 - old) / f64::from(1_000_000 - new);
+        }
+    }
+
     pub(super) fn aggress(&mut self, key: LevelKey, quantity: f64) {
         *self.aggressed.entry(key).or_default() += quantity;
     }
@@ -1287,10 +1384,10 @@ impl LevelBook {
     }
 }
 
-/// Insert one side's levels; returns its deepest price.
-fn insert_side(
+/// Append one side's levels to `shown`; returns its deepest price.
+fn append_side(
     feed: LevelFeed,
-    quantities: &mut BTreeMap<LevelKey, f64>,
+    shown: &mut Vec<(LevelKey, f64)>,
     side: Side,
     levels: &[FeedBookLevel],
 ) -> Option<f64> {
@@ -1299,7 +1396,7 @@ fn insert_side(
         let price = feed.matching_price(level.price);
         let quantity = level.quantity();
         if quantity > QTY_EPSILON {
-            quantities.insert(LevelKey::new(side, price), quantity);
+            shown.push((LevelKey::new(side, price), quantity));
         }
         deepest = Some(match (side, deepest) {
             (_, None) => price,
@@ -1356,7 +1453,13 @@ fn covered_keys(
 mod tests {
     use super::*;
 
-    const EXPONENT: f64 = 2.0;
+    const POWER: LevelQueueModel = power(2.0);
+
+    const fn power(cancel_ahead_exponent: f64) -> LevelQueueModel {
+        LevelQueueModel::Power {
+            cancel_ahead_exponent,
+        }
+    }
 
     const IMAGES: LevelFeed = LevelFeed {
         images: true,
@@ -1459,17 +1562,17 @@ mod tests {
     #[test]
     fn a_cancel_with_nothing_behind_is_all_ahead() {
         let mut position = LevelQueuePosition::joining(Some(100.0));
-        position.on_level(90.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(90.0, POWER, None);
         assert_eq!(position, in_view(90.0, 90.0));
     }
 
     #[test]
     fn a_cancel_splits_by_the_share_ahead() {
         let mut position = LevelQueuePosition::joining(Some(100.0));
-        position.on_level(150.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(150.0, POWER, None);
         assert_eq!(position.ahead(), Some(100.0));
         // 100 of 150 ahead: (2/3)^2 = 4/9 of the 30 canceled was ahead.
-        position.on_level(120.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(120.0, POWER, None);
         let ahead = position.ahead().unwrap();
         assert!((ahead - (100.0 - 30.0 * 4.0 / 9.0)).abs() < 1e-9, "{ahead}");
     }
@@ -1478,7 +1581,7 @@ mod tests {
     #[test]
     fn a_cancel_larger_than_the_quantity_behind_takes_the_rest_from_ahead() {
         let mut position = in_view(100.0, 110.0);
-        position.on_level(50.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(50.0, POWER, None);
         assert_eq!(position, in_view(50.0, 50.0));
     }
 
@@ -1488,7 +1591,7 @@ mod tests {
         let mut position = in_view(40.0, 100.0);
         assert_eq!(position.on_trade(10.0, None), 0.0);
         assert_eq!(position, in_view(30.0, 90.0));
-        position.on_level(90.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(90.0, POWER, None);
         assert_eq!(position, in_view(30.0, 90.0));
     }
 
@@ -1499,16 +1602,16 @@ mod tests {
     #[test]
     fn an_order_that_joined_behind_us_leaves_from_behind() {
         let mut position = LevelQueuePosition::joining(Some(360_000.0));
-        position.on_level(114_000.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(114_000.0, POWER, None);
         assert_eq!(position.ahead(), Some(114_000.0));
         for _ in 0..4 {
-            position.on_level(359_800.0, LevelQueueModel::Power, EXPONENT, None);
-            position.on_level(114_100.0, LevelQueueModel::Power, EXPONENT, None);
+            position.on_level(359_800.0, POWER, None);
+            position.on_level(114_100.0, POWER, None);
             assert_eq!(position.ahead(), Some(114_000.0));
         }
         // A drop no join behind us explains still splits by the share ahead.
-        position.on_level(359_800.0, LevelQueueModel::Power, EXPONENT, None);
-        position.on_level(300_000.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(359_800.0, POWER, None);
+        position.on_level(300_000.0, POWER, None);
         let ahead = position.ahead().unwrap();
         assert!(ahead < 114_000.0 && ahead > 100_000.0, "{ahead}");
     }
@@ -1518,13 +1621,13 @@ mod tests {
     #[test]
     fn joins_behind_fit_in_the_quantity_behind() {
         let mut position = LevelQueuePosition::joining(Some(100.0));
-        position.on_level(150.0, LevelQueueModel::Power, EXPONENT, None);
-        position.on_level(180.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(150.0, POWER, None);
+        position.on_level(180.0, POWER, None);
         // 80 behind, of joins of 50 and 30; then everything behind leaves.
-        position.on_level(100.0, LevelQueueModel::Power, 1e9, None);
+        position.on_level(100.0, power(1e9), None);
         assert_eq!(position.ahead(), Some(100.0));
         // No join behind is left to take a drop of 30, so it is from ahead.
-        position.on_level(70.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(70.0, POWER, None);
         assert_eq!(position.ahead(), Some(70.0));
     }
 
@@ -1540,7 +1643,7 @@ mod tests {
     #[test]
     fn an_emptied_level_survives_rounding_in_the_quantity_behind() {
         let mut position = in_view(7e-5, 0.0020300000000000006);
-        position.on_level(0.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(0.0, POWER, None);
         assert_eq!(position, in_view(0.0, 0.0));
     }
 
@@ -1548,7 +1651,7 @@ mod tests {
     fn an_order_out_of_view_joins_the_back_once_its_level_is_shown() {
         let mut position = LevelQueuePosition::joining(None);
         assert_eq!(position.on_trade(5.0, None), 0.0);
-        position.on_level(20.0, LevelQueueModel::Power, EXPONENT, None);
+        position.on_level(20.0, POWER, None);
         assert_eq!(position, in_view(20.0, 20.0));
     }
 
@@ -1560,6 +1663,30 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         BookSnapshot::new(0, "HELLOTRADE.BTCUSDCP", levels(bids), levels(asks))
+    }
+
+    /// Building the book at once must not depend on levels arriving sorted or
+    /// naming each price once.
+    #[test]
+    fn an_image_can_list_levels_in_any_order_and_the_last_at_a_price_wins() {
+        let mut book = LevelBook::new(IMAGES);
+        book.apply_image(&image(
+            &[(98.0, 2.0), (100.0, 1.0), (99.0, 4.0), (100.0, 5.0)],
+            &[(103.0, 6.0), (101.0, 3.0), (103.0, 7.0)],
+        ));
+        let expected = [
+            (Side::Buy, 98.0, 2.0),
+            (Side::Buy, 99.0, 4.0),
+            (Side::Buy, 100.0, 5.0),
+            (Side::Sell, 101.0, 3.0),
+            (Side::Sell, 103.0, 7.0),
+        ]
+        .map(|(side, price, quantity)| (LevelKey::new(side, price), quantity));
+        assert_eq!(*book.quantities, BTreeMap::from(expected));
+        assert_eq!(
+            (book.deepest_bid, book.deepest_ask),
+            (Some(98.0), Some(103.0))
+        );
     }
 
     #[test]
@@ -1832,23 +1959,23 @@ mod tests {
     fn power_model_characterization_boundary_and_scale_cases() {
         // Empty level: ahead stays 0.
         let mut empty = in_view(0.0, 0.0);
-        empty.on_level(0.0, LevelQueueModel::Power, EXPONENT, None);
+        empty.on_level(0.0, POWER, None);
         assert_eq!(empty, in_view(0.0, 0.0));
 
         // Zero ahead: cancellations never make ahead negative.
         let mut front = in_view(0.0, 100.0);
-        front.on_level(40.0, LevelQueueModel::Power, EXPONENT, None);
+        front.on_level(40.0, POWER, None);
         assert_eq!(front, in_view(0.0, 40.0));
 
         // Entire level canceled: ahead drops to 0.
         let mut wiped = in_view(30.0, 100.0);
-        wiped.on_level(0.0, LevelQueueModel::Power, EXPONENT, None);
+        wiped.on_level(0.0, POWER, None);
         assert_eq!(wiped, in_view(0.0, 0.0));
 
         // Scale invariance: multiplying all quantities by 1e6 or 1e-6 preserves relative ahead.
         for scale in [1e-6, 1.0, 1e6] {
             let mut pos = in_view(40.0 * scale, 100.0 * scale);
-            pos.on_level(70.0 * scale, LevelQueueModel::Power, EXPONENT, None);
+            pos.on_level(70.0 * scale, POWER, None);
             // share = 0.4^2 = 0.16; canceled = 30; ahead_next = 40 - 4.8 = 35.2
             let expected = 35.2 * scale;
             assert!(
@@ -1860,7 +1987,7 @@ mod tests {
 
         // Uniform exponent k=1 spreads cancels proportionally.
         let mut linear = in_view(40.0, 100.0);
-        linear.on_level(70.0, LevelQueueModel::Power, 1.0, None);
+        linear.on_level(70.0, power(1.0), None);
         assert!((linear.ahead().unwrap() - 28.0).abs() < 1e-12);
     }
 
@@ -1881,12 +2008,7 @@ mod tests {
         let key = LevelKey::new(Side::Buy, 100.0);
         book.apply_image(&bid_image(0, 100.0));
         book.apply_image(&bid_image(NS_PER_MS, 80.0));
-        pos.on_level(
-            80.0,
-            LevelQueueModel::Power,
-            EXPONENT,
-            book.pending_drop(key, None, NS_PER_MS),
-        );
+        pos.on_level(80.0, POWER, book.pending_drop(key, None, NS_PER_MS));
         assert!((pos.ahead().unwrap() - 36.8).abs() < 1e-12);
         // Matching trade of 20 arrives within book_lead_ns: restores 3.2 and takes 20 from front -> 20.0.
         let (shown, matched) = book.take_shown_drop(2 * NS_PER_MS, key, 20.0, None);
@@ -1900,15 +2022,15 @@ mod tests {
     fn risk_averse_model_cancels_behind_first_and_clamps_to_remaining_depth() {
         // 40 ahead, 60 behind (level=100). Cancel 30 <= 60 behind -> ahead stays 40.
         let mut pos = in_view(40.0, 100.0);
-        pos.on_level(70.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        pos.on_level(70.0, LevelQueueModel::RiskAverse, None);
         assert_eq!(pos.ahead(), Some(40.0));
 
         // Cancel another 50 (level 70 -> 20): 30 behind exhausted, 20 taken from ahead -> 20.
-        pos.on_level(20.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        pos.on_level(20.0, LevelQueueModel::RiskAverse, None);
         assert_eq!(pos.ahead(), Some(20.0));
 
         // Empty level -> ahead drops to 0.
-        pos.on_level(0.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        pos.on_level(0.0, LevelQueueModel::RiskAverse, None);
         assert_eq!(pos.ahead(), Some(0.0));
 
         // Book-lead reconciliation: drop of 20 with 60 behind leaves ahead=40,
@@ -1921,7 +2043,6 @@ mod tests {
         leading.on_level(
             80.0,
             LevelQueueModel::RiskAverse,
-            EXPONENT,
             book.pending_drop(key, None, NS_PER_MS),
         );
         assert_eq!(leading.ahead(), Some(40.0));
@@ -1938,11 +2059,11 @@ mod tests {
         // RiskAverse always satisfies ahead_1 <= ahead_2 even across JoinsBehind
         // 1%-tolerance matches and arbitrary cancel sizes.
         let mut o1 = LevelQueuePosition::joining(Some(40.0));
-        o1.on_level(60.0, LevelQueueModel::RiskAverse, EXPONENT, None);
+        o1.on_level(60.0, LevelQueueModel::RiskAverse, None);
         let mut o2 = LevelQueuePosition::joining(Some(60.0));
         for (ts, qty) in [(2, 100.0), (3, 30.0), (4, 80.0), (5, 25.0), (6, 0.0)] {
-            o1.on_level(qty, LevelQueueModel::RiskAverse, EXPONENT, None);
-            o2.on_level(qty, LevelQueueModel::RiskAverse, EXPONENT, None);
+            o1.on_level(qty, LevelQueueModel::RiskAverse, None);
+            o2.on_level(qty, LevelQueueModel::RiskAverse, None);
             assert!(
                 o1.ahead().unwrap() <= o2.ahead().unwrap() + 1e-12,
                 "ts={ts} qty={qty} o1={:?} o2={:?}",
@@ -1970,15 +2091,15 @@ mod tests {
         }
         let mut rng = Lcg(0x5EED_CAFE_1234_5678);
 
-        let configs = [
-            (LevelQueueModel::Power, 0.5),
-            (LevelQueueModel::Power, 1.0),
-            (LevelQueueModel::Power, 2.0),
-            (LevelQueueModel::Power, 5.0),
-            (LevelQueueModel::RiskAverse, 2.0),
+        let models = [
+            power(0.5),
+            power(1.0),
+            power(2.0),
+            power(5.0),
+            LevelQueueModel::RiskAverse,
         ];
 
-        for (model, exponent) in configs {
+        for model in models {
             for trial in 0..50 {
                 let init_qty = 0.001 + rng.next_f64() * 1000.0;
                 let mut pos = LevelQueuePosition::joining(Some(init_qty));
@@ -2017,14 +2138,14 @@ mod tests {
                             rng.next_f64() * 1200.0
                         };
                         book.apply_image(&bid_image(ts, new_qty));
-                        pos.on_level(new_qty, model, exponent, book.pending_drop(key, None, ts));
+                        pos.on_level(new_qty, model, book.pending_drop(key, None, ts));
                         let new_ahead = pos.ahead().unwrap();
                         assert!(
                             new_ahead.is_finite()
                                 && new_ahead >= 0.0
                                 && new_ahead <= new_qty + 1e-9
                                 && new_ahead <= prev_ahead + 1e-9,
-                            "model={model:?} exp={exponent} prev={prev_ahead} new={new_ahead} qty={new_qty}"
+                            "model={model:?} prev={prev_ahead} new={new_ahead} qty={new_qty}"
                         );
                     }
                 }

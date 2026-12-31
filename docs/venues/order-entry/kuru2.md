@@ -35,7 +35,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Resting orders & cancels** | Packed into one `replaceBySlotPacked` per batch across 62 per-account slots ([Order Slots](../../architecture/kuru-relay.md#order-slots)). Replaced orders reuse their slot in the same op; otherwise a slot is reused only once off the book with no unsettled tx naming it |
 | **IOC** | Market's native `batch` with `tif = IOC` |
 | **Post-only** | Crossing post-only rejects with `post-only order would cross` without reverting the batch |
-| **Modify** | Post-only Quoters only: in-place `replaceBySlotPacked` (1 call, 2 orders: cancel + place). Crossing replacement still deletes the old order and rests nothing. Non-post-only orders cancel and re-place |
+| **Modify** | Post-only Quoters only: in-place `replaceBySlotPacked` (1 call, 2 orders: cancel + place). Crossing replacement still deletes the old order and rests nothing. If the old order already left the book, its cancel is answered as already filled (it waits for its fill) and the new order still rests. Non-post-only orders cancel and re-place |
 | **Order IDs** | Cancels name the book's order ID (known only after ack); no client order IDs. Cancelling an order already off the book rejects with `order already filled` (no send if known gone) |
 | **Cancel-all** | None (cancels go as packed ops) |
 | **Local pre-send rejects** | Off chain tick, below market minimum (10 USDC on every market), or no free slot — rejected before sending while the rest of the batch still sends |
@@ -128,6 +128,7 @@ In `secrets.env`:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `STRATEGY_PRIVATE_KEY` | Required | Trading key ([which key](#funding-and-account)). Override with `private_key_env` |
 | `RPC_URL` | Required | Primary `https://` Monad JSON-RPC endpoint (non-`https://` refused) |
 | `RECONCILE_RPC_URL` | Required (unless `--disable-kuru2-reconcile`) | Independent second `https://` Monad JSON-RPC host for Multicall3 slot + balance reconciliation |
 | `KURU2_RECONCILE_INTERVAL_SECS` | `30` | Reconciliation interval in seconds (`1`–`300`) |

@@ -1,21 +1,25 @@
 # Updating the changelog
 
-The [changelog](../changelog.md) summarizes what changed for monte users each day.
+The [changelog](../changelog.md) summarizes what changed for monte users in each
+[release](../operations/deployment.md#releases). Changes from before the first
+release, `v0.1.0`, stay grouped by the day they merged.
 
 ## Select changes
 
-1. Check the latest entry and review the first-parent history of the current
-   `origin/main`. Include the latest listed day in your review so you catch
-   changes merged later that day. Check existing links to avoid duplicates.
-2. Group merges and squash commits by their committer timestamp on main in
-   Pacific time (`America/Los_Angeles`). Each day starts at midnight PT and
-   ends just before the next midnight, including daylight saving transitions.
-   Use the command below. Git’s `%cs` uses the commit’s recorded offset and
-   can put a late evening merge on the wrong day.
+1. Find published releases that the changelog does not cover yet. Compare its
+   latest entry with `gh release list`. Add a release only once it is
+   published: a merged Release PR may still be waiting for approval.
+2. List what each release added. A release contains the commits on `main` after
+   the previous release's tag, up to and including its own tag. For example, for
+   `v0.10.0`:
 
    ```sh
-   TZ=America/Los_Angeles git log --first-parent --date=format-local:%F --format='%cd %h %s' origin/main
+   git fetch --tags origin
+   git log --first-parent --format='%h %s' v0.9.0..v0.10.0
    ```
+
+   Go by the tags, not by merge dates: one day can have several releases, and
+   a release can span two days. Check existing links to avoid duplicates.
 
    Read the diff or linked docs to verify what users can do.
 3. Include new capabilities, behavior changes, important fixes, meaningful
@@ -23,12 +27,33 @@ The [changelog](../changelog.md) summarizes what changed for monte users each da
    CI, refactors, and copy edits unless they affect users. Leave out unmerged
    work and details of individual production strategies.
 
-## Organize each day
+   Decide by a change's effect, not its type. Read `refactor` PRs too: include
+   one that changes what users write or see, such as a renamed setting or a
+   refused config. Always include a breaking change, which has a `!` in its
+   title, as in `refactor(simulator)!: …`, or a `BREAKING CHANGE` note, and say
+   how to migrate.
 
-Use one `## YYYY-MM-DD` heading per day, newest first. Separate days with
-`---`. Use only these `###` headings, in this order, and omit empty sections.
-Apart from **Narrow fixes**, they match the topics in the
-[release notes](../operations/deployment.md#releases).
+## Organize each release
+
+Use one heading per release, newest first, with the version linked to its tag on
+GitHub:
+
+```md
+## [v0.10.0](https://github.com/monad-xyz/monte/releases/tag/v0.10.0) (2026-12-27)
+```
+
+The date is when the release was published, in Pacific time
+(`America/Los_Angeles`). This command prints it for `v0.10.0`:
+
+```sh
+TZ=America/Los_Angeles date -d "$(gh release view v0.10.0 --json publishedAt -q .publishedAt)" +%F
+```
+
+On macOS, use `gdate` from Homebrew's `coreutils` instead of `date`.
+
+Separate releases with `---`. Use only these `###` headings, in this order,
+and omit empty sections. Apart from **Narrow fixes**, they match the topics in
+the [release notes](../operations/deployment.md#releases).
 
 | Heading | What belongs here |
 | --- | --- |
@@ -49,16 +74,17 @@ subheadings.
 | Bug Fixes | Corrections to existing behavior, usually `fix` PRs |
 | Performance Improvements | Changes that make something faster or use less memory, usually `perf` PRs |
 
-Start from the type in the PR title. If a bullet covers several types, use
+Start from the type in the PR title. Put a `refactor` that affects users under
+**Features**. If a bullet covers several types, use
 the one that matters most to users.
 
 Place each change where users would look for it. For example, put a new
 trading venue under **Venues**, along with a recorder fix that affects all
 feeds. Put a Quoter change that applies to every venue under **Strategy &
-Runtime**. Group
-related changes on the same day and split unrelated changes into separate
-bullets. Put each performance improvement in the section for the feature it
-affects.
+Runtime**. Group related changes in the same release and split unrelated
+changes into separate bullets. If related changes shipped in different
+releases, give each release its own bullet that covers only what it added. Put
+each performance improvement in the section for the feature it affects.
 
 Within each subheading, order bullets by descending importance to users.
 Weigh the consequences of missing a change and how many users it affects.
@@ -66,8 +92,8 @@ Lead with required migrations, changes to trading behavior, critical fixes,
 or major new capabilities. Keep required migrations and fixes with serious
 trading or data integrity consequences under their topic.
 
-Collect the day’s remaining narrow fixes under **Narrow fixes** at the end
-of the day. Name the affected feature or venue in each bullet. If a change
+Collect the remaining narrow fixes under **Narrow fixes** at the end of the
+release. Name the affected feature or venue in each bullet. If a change
 also adds a major capability, describe it separately under its topic.
 
 Rank performance improvements by the size and reach of the improvement.
@@ -88,6 +114,6 @@ Rank performance improvements by the size and reach of the improvement.
   - **[`PassiveOFIImpulse`](signals/passive-ofi-impulse.md)** now matches trades to book reductions at the execution price ([#901](https://github.com/monad-xyz/monte/pull/901)).
   ```
 
-- Check dates, heading order, bullet priority, and links. Review the diff for
-  unintended changes to earlier entries. Run `npm --prefix apps/docs run build`
+- Check versions, dates, heading order, bullet priority, and links. Review the
+  diff for unintended changes to earlier entries. Run `npm --prefix apps/docs run build`
   from the repo root.
