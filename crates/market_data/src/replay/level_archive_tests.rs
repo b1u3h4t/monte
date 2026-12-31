@@ -798,6 +798,9 @@ fn tick_size_changes_replay_as_scalar_updates() {
         received_timestamp_ns: ts,
         timestamp_ns: ts,
         source_sequence: None,
+        book_mode: None,
+        source_channel: None,
+        previous_final_update_id: None,
         tick_size: tick.map(str::to_string),
         payload: ArchivedPayload::Snapshot {
             bids: vec![ArchivedLevel { price: 0.96, size: 10.0 }],
@@ -815,7 +818,16 @@ fn tick_size_changes_replay_as_scalar_updates() {
     ];
     let mut last_tick = None;
     let mut events = Vec::new();
-    read_events(&archive, &records, 0, i64::MAX, &mut last_tick, &mut events);
+    read_events(
+        &archive,
+        &records,
+        0,
+        i64::MAX,
+        &mut last_tick,
+        &mut events,
+        &mut Default::default(),
+    )
+    .unwrap();
     let instrument = InstrumentId::from("POLYMARKET.BTC-UPDOWN-5M-TEST_UP");
     let mut ticks = Vec::new();
     for event in events {

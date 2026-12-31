@@ -54,6 +54,11 @@ impl Book {
         pseq: Option<i64>,
         row: Row,
     ) -> Result<Option<Row>> {
+        // Tick-size scalars are not book rows. Replay emits them beside the
+        // next book event; they must not enter Bitget depth merging.
+        if matches!(row, Row::TickSize { .. }) {
+            return Ok(Some(row));
+        }
         if matches!(mode, Mode::Reset) {
             *self = Self::default();
             return Ok(Some(Row::Snapshot {
@@ -99,6 +104,7 @@ impl Book {
                 }
             },
             Row::Trade { .. } => bail!("trade in Bitget book row"),
+            Row::TickSize { .. } => return Ok(Some(row)),
         };
         // All depths in a synthetic minute image form a single atomic seed.
         if matches!(mode, Mode::ImageEnd) {
